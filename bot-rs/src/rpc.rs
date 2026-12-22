@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,16 @@ pub struct RpcLog {
     pub topics: Vec<String>,
 }
 
+const MIN_MULTICALL: usize = 10;
+
+fn size_independent(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    ["header not found", "unknown block", "block not found", "could not find block", "http 401", "http 403"]
+        .iter()
+        .any(|p| msg.contains(p))
+        || is_rate_limit(&Value::String(msg))
+}
+
 struct RateState {
     window_start: Instant,
     count: u32,
@@ -59,6 +70,8 @@ pub struct RpcClient {
     url: String,
     rate: Arc<Mutex<RateState>>,
     max_rps: u32,
+    /// Largest multicall this node has been willing to answer; lowered when one is refused.
+    max_multicall: Arc<AtomicUsize>,
 }
 
 impl RpcClient {
@@ -81,6 +94,7 @@ impl RpcClient {
                 count: 0,
             })),
             max_rps,
+            max_multicall: Arc::new(AtomicUsize::new(usize::MAX)),
         })
     }
 
@@ -119,40 +133,48 @@ impl RpcClient {
         &self.url
     }
 
+    /// A `null` result is passed through as `Value::Null` (e.g. the receipt of an unmined tx).
+    /// Replies without a result, server errors and rate limits are retried, and the error says
+    /// what the node actually answered.
     pub async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
         let req = JsonRpcRequest::new(1, method, params);
-        let mut last_err = None;
+        let mut last_err = anyhow!("RPC {method} request failed");
         for attempt in 0..3u64 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
+            }
             self.acquire(1).await;
-            match self.http.post(&self.url).json(&req).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body: JsonRpcResponse = match resp.json().await {
-                        Ok(b) => b,
-                        Err(err) => {
-                            last_err = Some(anyhow!(
-                                "RPC {method} invalid JSON (HTTP {status}): {err}"
-                            ));
-                            tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
-                            continue;
-                        }
-                    };
-                    if let Some(err) = body.error {
-                        return Err(anyhow!("RPC {method} error: {err}"));
-                    }
-                    return body
-                        .result
-                        .ok_or_else(|| anyhow!("RPC {method} returned no result"));
-                }
+            let resp = match self.http.post(&self.url).json(&req).send().await {
+                Ok(r) => r,
                 Err(err) => {
-                    last_err = Some(anyhow!("RPC {method} request failed: {err}"));
-                    if attempt < 2 {
-                        tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await;
+                    // The URL often contains an API key, so it must not reach the logs.
+                    last_err = anyhow!("RPC {method} request failed: {}", err.without_url());
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(err) => {
+                    last_err = anyhow!("RPC {method} read failed (HTTP {status}): {}", err.without_url());
+                    continue;
+                }
+            };
+            match parse_reply(&text) {
+                Reply::Result(v) => return Ok(v),
+                Reply::Error(e) => {
+                    last_err = anyhow!("RPC {method} error: {e}");
+                    if !is_rate_limit(&e) {
+                        return Err(last_err);
                     }
+                }
+                Reply::Unusable => {
+                    let snippet: String = text.chars().take(200).collect();
+                    last_err = anyhow!("RPC {method} returned no result (HTTP {status}): {snippet}");
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("RPC {method} request failed")))
+        Err(last_err)
     }
 
     pub async fn batch(
@@ -257,32 +279,53 @@ impl RpcClient {
         block_tag: &str,
         chunk_size: usize,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        use crate::abi::{Call3, IMulticall3, MULTICALL3};
         let mut out = Vec::with_capacity(calls.len());
-        for chunk in calls.chunks(chunk_size.max(1)) {
-            let c3: Vec<Call3> = chunk
-                .iter()
-                .map(|(target, data)| Call3 {
-                    target: *target,
-                    allowFailure: true,
-                    callData: Bytes::from(data.clone()),
-                })
-                .collect();
-            let encoded = IMulticall3::aggregate3Call { calls: c3 }.abi_encode();
-            let raw = self
-                .eth_call_raw_at(None, MULTICALL3, &encoded, block_tag, None)
-                .await?;
-            let results = IMulticall3::aggregate3Call::abi_decode_returns(&raw)
-                .context("failed to decode Multicall3 result")?;
-            for r in results {
-                if r.success {
-                    out.push(Some(r.returnData.to_vec()));
-                } else {
-                    out.push(None);
+        while out.len() < calls.len() {
+            let size = chunk_size.min(self.max_multicall.load(Ordering::Relaxed)).max(1);
+            let end = (out.len() + size).min(calls.len());
+            let chunk = &calls[out.len()..end];
+            match self.multicall3_once(chunk, block_tag).await {
+                Ok(r) => out.extend(r),
+                // The node may refuse large requests or replies: halve, and remember what works.
+                // A missing block or a rate limit would fail at any size.
+                Err(e) if chunk.len() > MIN_MULTICALL && !size_independent(&e) => {
+                    let smaller = (chunk.len() / 2).max(MIN_MULTICALL);
+                    self.max_multicall.fetch_min(smaller, Ordering::Relaxed);
+                    eprintln!("[warn] Multicall({}) 失败，改用每批 {smaller}: {e:#}", chunk.len());
                 }
+                Err(e) => return Err(e),
             }
         }
         Ok(out)
+    }
+
+    async fn multicall3_once(
+        &self,
+        chunk: &[(Address, Vec<u8>)],
+        block_tag: &str,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        use crate::abi::{Call3, IMulticall3, MULTICALL3};
+        let calls: Vec<Call3> = chunk
+            .iter()
+            .map(|(target, data)| Call3 {
+                target: *target,
+                allowFailure: true,
+                callData: Bytes::from(data.clone()),
+            })
+            .collect();
+        let encoded = IMulticall3::aggregate3Call { calls }.abi_encode();
+        let raw = self
+            .eth_call_raw_at(None, MULTICALL3, &encoded, block_tag, None)
+            .await?;
+        let results = IMulticall3::aggregate3Call::abi_decode_returns(&raw)
+            .context("failed to decode Multicall3 result")?;
+        if results.len() != chunk.len() {
+            return Err(anyhow!("Multicall3 returned {} of {} results", results.len(), chunk.len()));
+        }
+        Ok(results
+            .into_iter()
+            .map(|r| r.success.then(|| r.returnData.to_vec()))
+            .collect())
     }
 
     pub async fn estimate_gas(&self, from: Option<Address>, to: Address, data: &[u8]) -> Result<u64> {
@@ -355,6 +398,29 @@ impl RpcClient {
     }
 }
 
+enum Reply {
+    Result(Value),
+    Error(Value),
+    Unusable,
+}
+
+fn parse_reply(text: &str) -> Reply {
+    let Ok(Value::Object(mut body)) = serde_json::from_str::<Value>(text) else {
+        return Reply::Unusable;
+    };
+    if let Some(e) = body.remove("error").filter(|e| !e.is_null()) {
+        return Reply::Error(e);
+    }
+    body.remove("result").map_or(Reply::Unusable, Reply::Result)
+}
+
+fn is_rate_limit(error: &Value) -> bool {
+    let msg = error.to_string().to_ascii_lowercase();
+    ["rate limit", "request limit", "too many requests", "/second", "compute units per second"]
+        .iter()
+        .any(|p| msg.contains(p))
+}
+
 pub fn parse_hex_u64(val: &Value) -> Option<u64> {
     let s = val.as_str()?;
     let trimmed = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
@@ -376,4 +442,18 @@ pub fn parse_hex_u256(val: &Value) -> Option<U256> {
 pub fn parse_hex_bytes(val: &Value) -> Option<Vec<u8>> {
     let s = val.as_str()?;
     alloy_primitives::hex::decode(s).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_result_is_a_result_but_a_missing_one_is_not() {
+        assert!(matches!(parse_reply(r#"{"id":1,"result":null}"#), Reply::Result(Value::Null)));
+        assert!(matches!(parse_reply(r#"{"id":1,"result":"0x","error":null}"#), Reply::Result(_)));
+        assert!(matches!(parse_reply(r#"{"error":{"code":3},"result":null}"#), Reply::Error(_)));
+        assert!(matches!(parse_reply(r#"{"message":"payload too large"}"#), Reply::Unusable));
+        assert!(matches!(parse_reply("<html>"), Reply::Unusable));
+    }
 }

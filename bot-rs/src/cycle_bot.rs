@@ -382,8 +382,15 @@ async fn discover(rpc: &RpcClient, v: &Venues, tokens_file: Option<&str>) -> Res
             }
         }
     }
-    let res = rpc.multicall3(&calls).await?;
-    let pools = meta
+    let res = rpc
+        .multicall3(&calls)
+        .await
+        .context("查找池子失败，请检查 RPC_HTTP_URL 指向的节点")?;
+    let failed = res.iter().filter(|r| r.is_none()).count();
+    if failed > 0 {
+        eprintln!("[warn] {failed}/{} 个池子查询失败，这些池子不会参与扫描", calls.len());
+    }
+    let pools: Vec<Pool> = meta
         .into_iter()
         .zip(res)
         .filter_map(|((kind, t0, t1), r)| {
@@ -391,6 +398,9 @@ async fn discover(rpc: &RpcClient, v: &Venues, tokens_file: Option<&str>) -> Res
             (addr != Address::ZERO).then_some(Pool { kind, addr, t0, t1 })
         })
         .collect();
+    if pools.is_empty() {
+        return Err(anyhow!("一个池子都没找到，请确认 RPC_HTTP_URL 是以太坊主网节点"));
+    }
     Ok(Graph::new(symbols, tokens, pools))
 }
 
@@ -698,7 +708,8 @@ impl Bot<'_> {
                 }
                 Ok(None) if head <= target + 1 => self.pending.push((hash, target)),
                 Ok(None) => println!("[套利结果] ⏳ 目标区块 {target} 未打包（未花费Gas） tx={hash}"),
-                Err(_) => self.pending.push((hash, target)),
+                Err(_) if head <= target + 20 => self.pending.push((hash, target)),
+                Err(e) => println!("[套利结果] 查询失败，请手动核对 tx={hash}: {e:#}"),
             }
         }
     }
