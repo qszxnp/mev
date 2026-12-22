@@ -1,0 +1,40 @@
+# 密钥与本地配置：绝不能提交
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.keystore
+keystore/
+
+# Rust 编译产物（Cargo.lock 要提交）
+target/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Foundry 编译产物
+/out/
+/cache/
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# 日志与运行缓存
+logs/
+*.log
+nohup.out
+*.pid
+data/*
+!data/uniswap_tokenlist_mainnet.json
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.bak
