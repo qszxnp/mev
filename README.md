@@ -205,3 +205,21 @@ tail -f logs/liq_run.log   # 查看清算套利日志
 tail -f logs/arb_run.log   # 查看 ABA 套利日志
 ./stop_both.sh             # 停止两个程序
 ```
+
+---
+
+## 11. Rust 多跳套利 `cycle-bot`（仿 `0x5738...`）
+
+从 WETH 出发，经 2～4 个池子换回 WETH；覆盖 UniV2、SushiSwap、Uniswap V3 全部费率档。使用已部署的 `AtomicArbExecutor`（`ARB_EXECUTOR_CONTRACT_ADDRESS`），不需要重新部署合约。
+
+```bash
+cd /home/ubuntu/mev/bot-rs && cargo build --release && cd ..
+./bot-rs/target/release/mev-bot cycle-bot --once      # 只扫一个区块
+./bot-rs/target/release/mev-bot cycle-bot             # 持续运行，是否发送由 DRY_RUN 决定
+```
+
+- 每个区块：读取全部池子状态 → 本地闭式解排序 → 链上精确报价 → 模拟真实交易 → 提交私有 Bundle。
+- 验证通过的机会记录在 `logs/cycle_opps.jsonl`，DRY_RUN 时也会记录，可用来评估策略。
+- 常用参数：`--max-hops`、`--min-profit-eth`、`--bribe-ratio`、`--top-k`、`--tokens-file`。
+- 不要与 `probe_hunter.py` 或 `liq-bot` 用同一个钱包同时实盘，nonce 会冲突。
+- 尚未支持：Uniswap V4、Curve、Bancor、1inch 限价单、同一跳拆单。

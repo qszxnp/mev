@@ -247,9 +247,19 @@ impl RpcClient {
 
     /// Batch many read-only calls through Multicall3.aggregate3 (1 RPC item per ~150 calls).
     pub async fn multicall3(&self, calls: &[(Address, Vec<u8>)]) -> Result<Vec<Option<Vec<u8>>>> {
+        self.multicall3_at(calls, "latest", 150).await
+    }
+
+    /// Same as `multicall3`, pinned to `block_tag` so every chunk reads one consistent state.
+    pub async fn multicall3_at(
+        &self,
+        calls: &[(Address, Vec<u8>)],
+        block_tag: &str,
+        chunk_size: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
         use crate::abi::{Call3, IMulticall3, MULTICALL3};
         let mut out = Vec::with_capacity(calls.len());
-        for chunk in calls.chunks(150) {
+        for chunk in calls.chunks(chunk_size.max(1)) {
             let c3: Vec<Call3> = chunk
                 .iter()
                 .map(|(target, data)| Call3 {
@@ -259,7 +269,9 @@ impl RpcClient {
                 })
                 .collect();
             let encoded = IMulticall3::aggregate3Call { calls: c3 }.abi_encode();
-            let raw = self.eth_call_raw(None, MULTICALL3, &encoded).await?;
+            let raw = self
+                .eth_call_raw_at(None, MULTICALL3, &encoded, block_tag, None)
+                .await?;
             let results = IMulticall3::aggregate3Call::abi_decode_returns(&raw)
                 .context("failed to decode Multicall3 result")?;
             for r in results {

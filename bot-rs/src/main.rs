@@ -2,6 +2,7 @@ mod abi;
 mod arb_bot;
 mod bundle;
 mod config;
+mod cycle_bot;
 mod liquidation_bot;
 mod liquidation_monitor;
 mod math;
@@ -55,6 +56,34 @@ enum Commands {
         /// Print a summary line for every scanned block
         #[arg(long)]
         verbose: bool,
+    },
+    /// Multi-hop (2-4 legs) UniV2/Sushi/UniV3 WETH cycle arbitrage, modelled on 0x5738... (DRY_RUN default)
+    CycleBot {
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Maximum legs per cycle (2-4)
+        #[arg(long, default_value_t = 4)]
+        max_hops: usize,
+        /// Net profit kept after gas and bribe, in ETH
+        #[arg(long, default_value_t = 0.00003)]
+        min_profit_eth: f64,
+        /// Share of the net surplus paid to the block builder
+        #[arg(long, default_value_t = 0.5)]
+        bribe_ratio: f64,
+        /// Flash-loan size cap in WETH
+        #[arg(long, default_value_t = 200.0)]
+        max_loan_eth: f64,
+        /// How many candidate cycles get an exact on-chain quote per block
+        #[arg(long, default_value_t = 8)]
+        top_k: usize,
+        /// Address used as `from` for simulation (defaults to EXECUTOR_ADDRESS / the configured key)
+        #[arg(long)]
+        from: Option<String>,
+        /// JSON token universe: [{"symbol": "...", "address": "0x..."}]; replaces the built-in list
+        #[arg(long)]
+        tokens_file: Option<String>,
+        #[arg(long)]
+        once: bool,
     },
     /// Read-only Flashbots MEV-Share SSE pending orderflow listener
     MevShare {
@@ -157,6 +186,33 @@ async fn main() -> Result<()> {
                 verbose,
             )
             .await
+        }
+        Commands::CycleBot {
+            rpc,
+            max_hops,
+            min_profit_eth,
+            bribe_ratio,
+            max_loan_eth,
+            top_k,
+            from,
+            tokens_file,
+            once,
+        } => {
+            let client = RpcClient::new(rpc.unwrap_or_else(|| cfg.rpc_http_url.clone()))?;
+            let sim_from = from
+                .map(|s| Address::from_str(s.trim()).map_err(|e| anyhow::anyhow!("invalid --from: {e}")))
+                .transpose()?;
+            let opts = cycle_bot::Options {
+                max_hops: max_hops.clamp(2, cycle_bot::MAX_HOPS),
+                min_keep_wei: eth_to_wei(min_profit_eth),
+                bribe_ratio,
+                max_loan: eth_to_wei(max_loan_eth),
+                top_k: top_k.max(1),
+                sim_from,
+                tokens_file,
+                once,
+            };
+            cycle_bot::run(&client, &cfg, &opts).await
         }
         Commands::MevShare {
             url,

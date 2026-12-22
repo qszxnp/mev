@@ -142,6 +142,47 @@ sol! {
         function getAssetPrice(address asset) external view returns (uint256);
     }
 
+    interface IUniswapV2Factory {
+        function getPair(address a, address b) external view returns (address);
+    }
+
+    interface IUniswapV3Factory {
+        function getPool(address a, address b, uint24 fee) external view returns (address);
+    }
+
+    interface IUniswapV3Pool {
+        function liquidity() external view returns (uint128);
+    }
+
+    struct QuoteParams {
+        address tokenIn;
+        address tokenOut;
+        uint256 amountIn;
+        uint24 fee;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    interface IQuoterV2 {
+        function quoteExactInputSingle(QuoteParams memory params) external returns (
+            uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate
+        );
+    }
+
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    /// SwapRouter02: amountIn == 0 means "spend the router's own balance of tokenIn".
+    interface ISwapRouter02 {
+        function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+    }
+
     interface IUniswapV2Pair {
         function token0() external view returns (address);
         function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
