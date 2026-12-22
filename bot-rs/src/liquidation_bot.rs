@@ -39,12 +39,19 @@ const COLD_BLOCKS: u64 = 50;
 const COOLDOWN_BLOCKS: u64 = 10;
 /// Smaller Aave debts cannot pay for the gas.
 const MIN_AAVE_DEBT_USD: u64 = 100;
+/// Below this a position is old bad debt rather than something the last price move caused.
+const FRESH_HF: f64 = 0.95;
+const WORTHLESS_LOSS: f64 = 0.05;
+/// First and longest ban for a collateral that sells far below its oracle price.
+const BAN_BLOCKS: (u64, u64) = (25, 1200);
+/// Quoting may run this long before a newer block takes precedence over the rest of the queue.
+const QUEUE_BUDGET: Duration = Duration::from_secs(8);
 const DISCOVERY_BLOCKS: u64 = 5;
 const API_REFRESH: Duration = Duration::from_secs(1800);
 const SUMMARY_BLOCKS: u64 = 300;
 /// The same signed transaction is offered for this many consecutive blocks.
 const TARGET_BLOCKS: u64 = 2;
-/// Shares of the allowed amount to try: a large sale can move the price more than the bonus.
+/// Shares of the allowed amount: a large sale can move the price more than the bonus pays.
 const SIZES_BPS: [u64; 3] = [10_000, 4_000, 1_500];
 const SCAN_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -224,6 +231,21 @@ struct Size {
     received: U256,
     /// Aave only: `debtToCover`.
     cover: U256,
+}
+
+struct Quote {
+    size: Size,
+    route: Value,
+    pnl: f64,
+    /// Loss as a share of the debt repaid.
+    loss_ratio: f64,
+}
+
+enum Quoted {
+    Good(Quote),
+    Bad,
+    /// Even a small sale loses far more than fees and slippage explain.
+    Worthless,
 }
 
 struct Money {
@@ -423,6 +445,8 @@ struct Bot<'a> {
     /// Position -> block until which it is ignored.
     cooldown: HashMap<String, u64>,
     prices: HashMap<Address, f64>,
+    /// (collateral, loan) -> (banned until block, length of the last ban).
+    banned: HashMap<(Address, Address), (u64, u64)>,
     /// Positions below the liquidation line that were not worth it, this block.
     ignored: usize,
     heads: Option<watch::Receiver<Head>>,
@@ -549,11 +573,27 @@ impl Bot<'_> {
             .chain(aave.into_iter().map(|c| Position::Aave(Box::new(c))))
             .filter(|p| self.cooldown.get(p.key()).is_none_or(|b| *b <= head.number))
             .collect();
-        if self.opts.check_near {
-            out.sort_by(|a, b| a.hf().total_cmp(&b.hf()));
-            out.truncate(self.opts.max_quotes);
-        }
+        out.retain(|p| !self.is_banned(p, head.number));
         Ok(out)
+    }
+
+    fn is_banned(&self, p: &Position, block: u64) -> bool {
+        self.banned.get(&(p.collateral().0, p.loan().0)).is_some_and(|(until, _)| *until > block)
+    }
+
+    /// Stop quoting a collateral nobody buys near its oracle price. Every borrower in such a
+    /// market looks profitable, so without this they crowd out real opportunities. Collateral
+    /// priced by Aave is exempt: there a bad quote is more likely a passing fault.
+    async fn ban(&mut self, p: &Position, block: u64) -> Result<()> {
+        let (coll, sym, _) = p.collateral();
+        if self.price(coll).await?.is_some() {
+            return Ok(());
+        }
+        let key = (coll, p.loan().0);
+        let blocks = self.banned.get(&key).map_or(BAN_BLOCKS.0, |(_, n)| (n * 4).min(BAN_BLOCKS.1));
+        self.banned.insert(key, (block + blocks, blocks));
+        println!("  [拉黑] {sym}/{} 卖不到预言机价格，{blocks} 个区块内不再报价", p.loan().1);
+        Ok(())
     }
 
     fn nearest(&self) -> String {
@@ -595,9 +635,13 @@ impl Bot<'_> {
                 }
             }
         }
-        queue.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Fresh ones first, then by value.
+        queue.sort_by(|a, b| {
+            let stale = |p: &Position| p.hf() < FRESH_HF;
+            stale(&a.2).cmp(&stale(&b.2)).then(b.0.total_cmp(&a.0))
+        });
         println!(
-            "[{}] block={} baseFee={:.4}gwei ETH=${eth_usd:.0} | 监控 Morpho={} Aave={} | 可清算={} 忽略={} | 值得盯的 {} | {}ms {}次请求",
+            "[{}] block={} baseFee={:.4}gwei ETH=${eth_usd:.0} | 监控 Morpho={} Aave={} | 可清算={} 忽略={} 拉黑币种={} | 值得盯的 {} | {}ms {}次请求",
             Local::now().format("%H:%M:%S"),
             head.number,
             u256_to_f64(head.base_fee, 9),
@@ -605,11 +649,26 @@ impl Bot<'_> {
             self.watch.aave_users.len(),
             queue.iter().filter(|(_, _, p)| p.hf() < 1.0).count(),
             self.ignored,
+            self.banned.values().filter(|(until, _)| *until > head.number).count(),
             self.nearest(),
             started.elapsed().as_millis(),
             self.rpc.requests_sent() - requests
         );
+        let quoting = Instant::now();
+        let mut quoted = 0;
         for (gain, usd, p) in queue {
+            if self.is_banned(&p, head.number) {
+                continue;
+            }
+            if self.opts.check_near && quoted >= self.opts.max_quotes {
+                break;
+            }
+            // Whatever is left is found again by the next scan, with fresh prices.
+            if quoting.elapsed() > QUEUE_BUDGET && self.head().is_some_and(|h| h.number > head.number) {
+                println!("[提示] 已有新区块，剩下的仓位下次再查");
+                break;
+            }
+            quoted += 1;
             let near = p.hf() >= 1.0;
             println!(
                 "[{}] {} | 理论奖励 ${gain:.2}",
@@ -625,7 +684,8 @@ impl Bot<'_> {
             }
             // A bundle that lost the race is worth offering again if the position is still there.
             if self.stats.sent == sent {
-                self.cooldown.insert(p.key().to_string(), head.number + COOLDOWN_BLOCKS);
+                let blocks = if p.hf() < FRESH_HF { COLD_BLOCKS } else { COOLDOWN_BLOCKS };
+                self.cooldown.insert(p.key().to_string(), head.number + blocks);
             }
             if self.stats.reverted >= self.opts.max_reverts {
                 break;
@@ -634,39 +694,63 @@ impl Bot<'_> {
         Ok(())
     }
 
-    /// Best size by quoted profit. Smaller sizes are only tried when selling everything loses.
-    async fn quote(&self, p: &Position) -> Option<(Size, Value, f64)> {
+    /// Quote one size: the route and its profit in loan tokens.
+    async fn quote_size(&self, p: &Position, share_bps: u64) -> Option<Quote> {
         let (coll, coll_sym, coll_dec) = p.collateral();
         let (loan, loan_sym, loan_dec) = p.loan();
-        for size in SIZES_BPS.iter().filter_map(|s| p.size(*s)) {
-            let Some(route) = kyber_get_route(&self.http, &self.kyber, coll, loan, size.received).await else {
-                println!("  [报价] {}% 没拿到报价（没有路线，或 KyberSwap 不可用）", size.share_bps / 100);
-                continue;
-            };
-            let out = route
-                .get("amountOut")
-                .and_then(Value::as_str)
-                .and_then(|s| U256::from_str_radix(s, 10).ok())
-                .unwrap_or_default();
-            let pnl = u256_to_f64(out, loan_dec) - u256_to_f64(size.repaid, loan_dec);
-            println!(
-                "  [报价] {}%：得到 {:.4} {coll_sym}，卖出 {:.4} {loan_sym}，偿还 {:.4} {loan_sym}，毛利 {pnl:+.4}",
-                size.share_bps / 100,
-                u256_to_f64(size.received, coll_dec),
-                u256_to_f64(out, loan_dec),
-                u256_to_f64(size.repaid, loan_dec)
-            );
-            if pnl > 0.0 {
-                return Some((size, route, pnl));
-            }
+        let size = p.size(share_bps)?;
+        let Some(route) = kyber_get_route(&self.http, &self.kyber, coll, loan, size.received).await else {
+            println!("  [报价] {}% 没拿到报价（没有路线，或 KyberSwap 不可用）", share_bps / 100);
+            return None;
+        };
+        let out = route
+            .get("amountOut")
+            .and_then(Value::as_str)
+            .and_then(|s| U256::from_str_radix(s, 10).ok())
+            .unwrap_or_default();
+        let repaid = u256_to_f64(size.repaid, loan_dec);
+        let pnl = u256_to_f64(out, loan_dec) - repaid;
+        println!(
+            "  [报价] {}%：得到 {:.4} {coll_sym}，卖出 {:.4} {loan_sym}，偿还 {repaid:.4} {loan_sym}，毛利 {pnl:+.4}",
+            share_bps / 100,
+            u256_to_f64(size.received, coll_dec),
+            u256_to_f64(out, loan_dec),
+        );
+        Some(Quote { size, route, pnl, loss_ratio: -pnl / repaid })
+    }
+
+    /// Everything if that pays; otherwise the smallest share, which shows whether size is the
+    /// problem at all, and only then the one in between.
+    async fn quote(&self, p: &Position) -> Quoted {
+        let [all, middle, least] = SIZES_BPS;
+        let full = self.quote_size(p, all).await;
+        if let Some(q) = full.filter(|q| q.pnl > 0.0) {
+            return Quoted::Good(q);
         }
-        None
+        match self.quote_size(p, least).await {
+            Some(small) if small.pnl > 0.0 => {
+                let mid = self.quote_size(p, middle).await;
+                Quoted::Good(mid.filter(|m| m.pnl > small.pnl).unwrap_or(small))
+            }
+            Some(small) if small.loss_ratio < WORTHLESS_LOSS => Quoted::Bad,
+            // Also when no size got a quote: nobody buys it.
+            Some(_) => Quoted::Worthless,
+            None if p.size(least).is_some() => Quoted::Worthless,
+            None => Quoted::Bad,
+        }
     }
 
     async fn liquidate(&mut self, p: &Position, seen: Head, loan_usd: f64, eth_usd: f64) -> Result<()> {
-        let Some((size, route, _)) = self.quote(p).await else {
-            println!("  [跳过] 没有能赚钱的卖出报价");
-            return Ok(());
+        let Quote { size, route, .. } = match self.quote(p).await {
+            Quoted::Good(q) => q,
+            Quoted::Bad => {
+                println!("  [跳过] 没有能赚钱的卖出报价");
+                return Ok(());
+            }
+            Quoted::Worthless => {
+                println!("  [跳过] 抵押品卖不掉或严重亏损");
+                return self.ban(p, seen.number).await;
+            }
         };
         if p.hf() >= 1.0 {
             println!("  [仅报价] 还没到清算线");
@@ -1061,6 +1145,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         health: HashMap::new(),
         cooldown: HashMap::new(),
         prices: HashMap::new(),
+        banned: HashMap::new(),
         ignored: 0,
         heads: None,
         last_api: None,
