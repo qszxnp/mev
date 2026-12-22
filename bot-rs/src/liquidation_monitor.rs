@@ -1,11 +1,11 @@
 use crate::abi::{
     decode_erc20_symbol, AaveTokenData, IAaveOracle, IAaveProtocolDataProvider, IAaveV3Pool,
-    IERC20Meta, IMorphoBlue, IOracle, MarketParams, AAVE_DATA_PROVIDER, AAVE_ORACLE, AAVE_V3_POOL,
-    MORPHO_BLUE, TOPIC_AAVE_BORROW, TOPIC_AAVE_LIQ, TOPIC_MORPHO_BORROW, TOPIC_MORPHO_LIQ,
+    IERC20Meta, IIrm, IMorphoBlue, IMulticall3, IOracle, MarketParams, MorphoMarket,
+    AAVE_DATA_PROVIDER, AAVE_ORACLE, AAVE_V3_POOL, MORPHO_BLUE, MULTICALL3, TOPIC_AAVE_BORROW, TOPIC_AAVE_LIQ, TOPIC_MORPHO_BORROW, TOPIC_MORPHO_LIQ,
 };
 use crate::config::Config;
 use crate::math::{
-    morpho_lif, morpho_to_assets_down, morpho_to_assets_up, u256_to_f64, ORACLE_PRICE_SCALE, WAD,
+    morpho_interest, morpho_lif, morpho_to_assets_down, morpho_to_assets_up, u256_to_f64, ORACLE_PRICE_SCALE, WAD,
 };
 use crate::rpc::RpcClient;
 use alloy_primitives::{Address, FixedBytes, U256};
@@ -19,6 +19,8 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
+
+pub const WATCHLIST_CAP: usize = 20_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Watchlist {
@@ -49,7 +51,14 @@ pub fn save_watchlist(path: &Path, data: &Watchlist) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_string_pretty(data)?)?;
+    write_atomic(path, &serde_json::to_string_pretty(data)?)
+}
+
+/// A crash halfway through a plain write would leave broken JSON, which loads as an empty list.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -64,8 +73,7 @@ pub fn save_token_cache(path: &Path, data: &TokenCache) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_string_pretty(data)?)?;
-    Ok(())
+    write_atomic(path, &serde_json::to_string_pretty(data)?)
 }
 
 pub fn classify_hf(hf: f64, threshold: f64) -> &'static str {
@@ -113,8 +121,9 @@ pub async fn resolve_token_meta(
         let decimals = res
             .get(i * 2 + 1)
             .and_then(|v| v.as_ref())
-            .and_then(|b| IERC20Meta::decimalsCall::abi_decode_returns(b).ok())
-            .unwrap_or(18);
+            .and_then(|b| IERC20Meta::decimalsCall::abi_decode_returns(b).ok());
+        // Guessing 18 would misprice the token by orders of magnitude; leave it unknown instead.
+        let Some(decimals) = decimals else { continue };
         cache.insert(key.clone(), TokenMeta { symbol, decimals });
     }
     Ok(())
@@ -123,7 +132,7 @@ pub async fn resolve_token_meta(
 /// Keep a deduplicated, recency-ordered list capped at `cap` entries.
 /// (Previously BTreeSet was used and "last cap" took lexicographically largest
 /// addresses, silently evicting recently active positions at random.)
-fn push_recent(vec: &mut Vec<String>, item: String, cap: usize) {
+pub fn push_recent(vec: &mut Vec<String>, item: String, cap: usize) {
     if let Some(pos) = vec.iter().position(|x| *x == item) {
         vec.remove(pos);
     }
@@ -150,7 +159,7 @@ async fn discover_from_logs_once(
         rpc_log.get_logs(MORPHO_BLUE, TOPIC_MORPHO_LIQ, from_block, to_block),
     )?;
 
-    let cap = 1000usize;
+    let cap = WATCHLIST_CAP;
     for lg in aave_logs {
         if let Some(t2) = lg.topics.get(2) {
             if t2.len() >= 40 {
@@ -246,7 +255,12 @@ pub struct AavePosition {
 
 #[derive(Debug, Clone)]
 pub struct MorphoCandidate {
+    /// `marketId:borrower`, as stored in the watchlist.
+    pub key: String,
     pub market_params: MarketParams,
+    /// Liquidation incentive factor and oracle price, for sizing partial liquidations.
+    pub lif: U256,
+    pub oracle_price: U256,
     pub borrower: Address,
     pub borrower_str: String,
     pub borrow_shares: U256,
@@ -268,6 +282,7 @@ pub struct MorphoCandidate {
     pub status: &'static str,
 }
 
+/// One Aave position: the collateral/debt pair with the largest liquidation bonus.
 #[derive(Debug, Clone)]
 pub struct AaveCandidate {
     pub user: String,
@@ -278,13 +293,87 @@ pub struct AaveCandidate {
     pub debt_symbol: String,
     pub coll_dec: u8,
     pub debt_dec: u8,
-    pub debt_to_cover: U256,
-    pub expected_collateral: U256,
-    pub liquidation_bonus_bps: u64,
     pub hf: f64,
     pub debt_usd: f64,
-    pub coll_usd: f64,
-    pub status: &'static str,
+    pub terms: AaveTerms,
+}
+
+/// Inputs of Aave's liquidation maths. Prices and `total_debt_base` use 8 decimals.
+#[derive(Debug, Clone, Copy)]
+pub struct AaveTerms {
+    pub hf: U256,
+    pub total_debt_base: U256,
+    pub debt: U256,
+    pub debt_price: U256,
+    pub debt_unit: U256,
+    pub coll: U256,
+    pub coll_price: U256,
+    pub coll_unit: U256,
+    pub bonus_bps: U256,
+    pub fee_bps: U256,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AaveSize {
+    /// Value to pass as `debtToCover` (and to borrow with the flash loan).
+    pub debt_to_cover: U256,
+    /// Debt the pool will actually take.
+    pub repaid: U256,
+    /// Collateral the liquidator receives, after the protocol fee.
+    pub received: U256,
+}
+
+impl AaveTerms {
+    /// Mirrors `LiquidationLogic.executeLiquidationCall` (aave-v3-origin, v3.3 and later) for
+    /// `share_bps` of the largest allowed amount. `None` when the pool would refuse it.
+    pub fn size(&self, share_bps: u64) -> Option<AaveSize> {
+        let bps = U256::from(10_000u64);
+        let base = |v: u64| U256::from(v) * U256::from(100_000_000u64);
+        let debt_base = (self.debt * self.debt_price).div_ceil(self.debt_unit);
+        let coll_base = self.coll * self.coll_price / self.coll_unit;
+
+        // Half of the *total* debt is the limit, but only for positions of $2000 and up that
+        // are not deeply under water. Everything else may be, and often must be, closed fully.
+        let mut max = self.debt;
+        if coll_base >= base(2000)
+            && debt_base >= base(2000)
+            && self.hf > U256::from(950_000_000_000_000_000u64)
+        {
+            let half = self.total_debt_base / U256::from(2u64);
+            if debt_base > half {
+                max = half * self.debt_unit / self.debt_price;
+            }
+        }
+        let cover = max * U256::from(share_bps) / bps;
+        let wanted = self.debt_price * cover * self.coll_unit / (self.coll_price * self.debt_unit)
+            * self.bonus_bps / bps;
+        let (taken, repaid) = if wanted > self.coll {
+            let need = self.coll_price * self.coll * self.debt_unit / (self.debt_price * self.coll_unit);
+            (self.coll, (need * bps).div_ceil(self.bonus_bps))
+        } else {
+            (wanted, cover)
+        };
+        // Leaving less than $1000 of both debt and collateral reverts with MustNotLeaveDust.
+        // One dollar of margin absorbs interest and rounding.
+        if repaid < self.debt && taken < self.coll {
+            let debt_left = (self.debt - repaid) * self.debt_price / self.debt_unit;
+            let coll_left = (self.coll - taken) * self.coll_price / self.coll_unit;
+            if debt_left < base(1001) || coll_left < base(1001) {
+                return None;
+            }
+        }
+        let bonus = taken - taken * bps / self.bonus_bps;
+        let received = taken - (bonus * self.fee_bps).div_ceil(bps);
+        // When a side is closed completely, interest accrued before inclusion must be covered
+        // too, or dust is left behind. The pool only takes what it needs; the rest goes back.
+        let closes = repaid == self.debt || taken == self.coll;
+        let debt_to_cover = if closes {
+            repaid + repaid / U256::from(1000u64) + U256::from(1u64)
+        } else {
+            repaid
+        };
+        (!received.is_zero() && !repaid.is_zero()).then_some(AaveSize { debt_to_cover, repaid, received })
+    }
 }
 
 pub async fn scan_aave_positions(
@@ -348,34 +437,42 @@ fn be_u256(bytes: &[u8]) -> U256 {
     }
 }
 
-fn be_u64(bytes: &[u8]) -> u64 {
-    if bytes.len() < 8 {
-        return 0;
-    }
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(&bytes[bytes.len() - 8..]);
-    u64::from_be_bytes(arr)
-}
-
 fn u256_to_u64(v: U256) -> u64 {
-    v.to_string().parse::<u64>().unwrap_or(u64::MAX)
-}
-
-fn percent_mul(value: U256, bps: u64) -> U256 {
-    (value * U256::from(bps) + U256::from(5000u64)) / U256::from(10_000u64)
-}
-
-fn percent_div(value: U256, bps: u64) -> U256 {
-    if bps == 0 {
-        return U256::ZERO;
-    }
-    (value * U256::from(10_000u64) + U256::from(bps / 2)) / U256::from(bps)
+    v.saturating_to()
 }
 
 struct MarketInfo {
+    raw: MorphoMarket,
     params: MarketParams,
     total_borrow_assets: U256,
     total_borrow_shares: U256,
+}
+
+/// `market()` reports debt as of the last interaction, but `liquidate` accrues interest first.
+/// In quiet markets with a high LLTV that difference alone decides whether a position is liquidatable.
+async fn accrue_interest(rpc: &RpcClient, markets: &mut HashMap<String, MarketInfo>) -> Result<()> {
+    let ids: Vec<String> = markets
+        .iter()
+        .filter(|(_, m)| m.params.irm != Address::ZERO)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut calls = vec![(MULTICALL3, IMulticall3::getCurrentBlockTimestampCall {}.abi_encode())];
+    for id in &ids {
+        let m = &markets[id];
+        calls.push((
+            m.params.irm,
+            IIrm::borrowRateViewCall { marketParams: m.params.clone(), market: m.raw.clone() }.abi_encode(),
+        ));
+    }
+    let res = rpc.multicall3(&calls).await?;
+    let word = |i: usize| res[i].as_ref().filter(|b| b.len() >= 32).map(|b| be_u256(b));
+    let now = word(0).ok_or_else(|| anyhow::anyhow!("block timestamp unavailable"))?;
+    for (i, id) in ids.iter().enumerate() {
+        let (Some(rate), Some(m)) = (word(i + 1), markets.get_mut(id)) else { continue };
+        let elapsed = now.saturating_sub(U256::from(m.raw.lastUpdate));
+        m.total_borrow_assets += morpho_interest(m.total_borrow_assets, rate, elapsed);
+    }
+    Ok(())
 }
 
 pub async fn collect_morpho_positions(
@@ -437,6 +534,14 @@ pub async fn collect_morpho_positions(
         markets.insert(
             mid_s.clone(),
             MarketInfo {
+                raw: MorphoMarket {
+                    totalSupplyAssets: mk.totalSupplyAssets,
+                    totalSupplyShares: mk.totalSupplyShares,
+                    totalBorrowAssets: mk.totalBorrowAssets,
+                    totalBorrowShares: mk.totalBorrowShares,
+                    lastUpdate: mk.lastUpdate,
+                    fee: mk.fee,
+                },
                 params: MarketParams {
                     loanToken: mp.loanToken,
                     collateralToken: mp.collateralToken,
@@ -449,6 +554,8 @@ pub async fn collect_morpho_positions(
             },
         );
     }
+
+    accrue_interest(rpc, &mut markets).await?;
 
     let oracles: Vec<Address> = oracle_set.into_iter().collect();
     let price_data = IOracle::priceCall {}.abi_encode();
@@ -537,15 +644,18 @@ pub async fn collect_morpho_positions(
 
         let loan_key = format!("{:#x}", m.params.loanToken).to_ascii_lowercase();
         let col_key = format!("{:#x}", m.params.collateralToken).to_ascii_lowercase();
-        let loan_meta = token_cache.get(&loan_key);
-        let col_meta = token_cache.get(&col_key);
-        let loan_symbol = loan_meta.map(|x| x.symbol.clone()).unwrap_or_else(|| "?".into());
-        let loan_dec = loan_meta.map(|x| x.decimals).unwrap_or(18);
-        let col_symbol = col_meta.map(|x| x.symbol.clone()).unwrap_or_else(|| "?".into());
-        let col_dec = col_meta.map(|x| x.decimals).unwrap_or(18);
+        let (Some(loan_meta), Some(col_meta)) = (token_cache.get(&loan_key), token_cache.get(&col_key))
+        else {
+            continue;
+        };
+        let (loan_symbol, loan_dec) = (loan_meta.symbol.clone(), loan_meta.decimals);
+        let (col_symbol, col_dec) = (col_meta.symbol.clone(), col_meta.decimals);
 
         out.push(MorphoCandidate {
+            key: format!("{mid_s}:{user_s}"),
             market_params: m.params.clone(),
+            lif,
+            oracle_price: price,
             borrower: user,
             borrower_str: user_s,
             borrow_shares,
@@ -572,71 +682,54 @@ pub async fn collect_morpho_positions(
     Ok(out)
 }
 
-#[derive(Clone)]
 struct AaveReserveInfo {
     asset: Address,
     symbol: String,
     decimals: u8,
     bonus_bps: u64,
     protocol_fee_bps: u64,
-    emode_category: u64,
+    /// Position in the pool's reserve list, which is also its bit in the eMode bitmaps.
+    id: usize,
     price: U256,
 }
 
-/// Collect Aave V3 liquidation candidates (uses AaveProtocolDataProvider + AaveOracle).
-/// `max_users` limits full reserve-detail queries to the riskiest N users.
-pub async fn collect_aave_candidates(
-    rpc: &RpcClient,
-    users: &[String],
-    hf_threshold: f64,
-    min_debt_usd: f64,
-    max_users: usize,
-    token_cache: &mut TokenCache,
-) -> Result<Vec<AaveCandidate>> {
-    // 1) account data for all watchlist users (one multicall)
-    let mut calls = Vec::with_capacity(users.len());
-    let mut valid = Vec::with_capacity(users.len());
-    for u in users {
-        if let Ok(addr) = Address::from_str(u) {
-            let idx = calls.len();
-            calls.push((
-                AAVE_V3_POOL,
-                IAaveV3Pool::getUserAccountDataCall { user: addr }.abi_encode(),
-            ));
-            valid.push((idx, u.clone(), addr));
-        }
-    }
-    if calls.is_empty() {
-        return Ok(Vec::new());
-    }
-    let res = rpc.multicall3(&calls).await?;
-    let mut risky: Vec<(f64, f64, String, Address)> = Vec::new();
-    for (idx, u, addr) in valid {
-        let Some(bytes) = res.get(idx).and_then(|v| v.as_ref()) else {
-            continue;
-        };
-        let Ok(d) = IAaveV3Pool::getUserAccountDataCall::abi_decode_returns(bytes) else {
-            continue;
-        };
-        let debt_usd = u256_to_f64(d.totalDebtBase, 8);
-        if debt_usd < min_debt_usd {
-            continue;
-        }
-        let hf = u256_to_f64(d.healthFactor, 18);
-        if hf >= hf_threshold {
-            continue;
-        }
-        risky.push((hf, debt_usd, u, addr));
-    }
-    risky.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    if max_users > 0 {
-        risky.truncate(max_users);
-    }
-    if risky.is_empty() {
-        return Ok(Vec::new());
-    }
+#[derive(Debug, Clone)]
+pub struct AaveAccount {
+    pub user: String,
+    pub addr: Address,
+    pub hf: f64,
+    pub hf_wad: U256,
+    pub debt_base: U256,
+}
 
-    // 2) all Aave reserve tokens + configs + prices
+/// Health of each user; `None` where the call failed.
+pub async fn aave_accounts(rpc: &RpcClient, users: &[String]) -> Result<Vec<AaveAccount>> {
+    let valid: Vec<(String, Address)> = users
+        .iter()
+        .filter_map(|u| Address::from_str(u).ok().map(|a| (u.clone(), a)))
+        .collect();
+    let calls: Vec<_> = valid
+        .iter()
+        .map(|(_, a)| (AAVE_V3_POOL, IAaveV3Pool::getUserAccountDataCall { user: *a }.abi_encode()))
+        .collect();
+    let res = rpc.multicall3(&calls).await?;
+    Ok(valid
+        .into_iter()
+        .zip(res)
+        .filter_map(|((user, addr), b)| {
+            let d = IAaveV3Pool::getUserAccountDataCall::abi_decode_returns(&b?).ok()?;
+            Some(AaveAccount {
+                user,
+                addr,
+                hf: u256_to_f64(d.healthFactor, 18),
+                hf_wad: d.healthFactor,
+                debt_base: d.totalDebtBase,
+            })
+        })
+        .collect())
+}
+
+async fn aave_reserves(rpc: &RpcClient) -> Result<Vec<AaveReserveInfo>> {
     let raw = rpc
         .eth_call_raw(
             None,
@@ -644,252 +737,162 @@ pub async fn collect_aave_candidates(
             &IAaveProtocolDataProvider::getAllReservesTokensCall {}.abi_encode(),
         )
         .await?;
-    let reserves: Vec<AaveTokenData> =
+    let list: Vec<AaveTokenData> =
         IAaveProtocolDataProvider::getAllReservesTokensCall::abi_decode_returns(&raw)?;
-    let n = reserves.len();
-    if n == 0 {
-        return Ok(Vec::new());
+    let reserve_data = alloy_primitives::keccak256("getReserveData(address)")[..4].to_vec();
+    let mut calls = Vec::with_capacity(list.len() * 2);
+    for r in &list {
+        let mut data = reserve_data.clone();
+        data.extend_from_slice(r.tokenAddress.into_word().as_slice());
+        calls.push((AAVE_V3_POOL, data));
+        calls.push((AAVE_ORACLE, IAaveOracle::getAssetPriceCall { asset: r.tokenAddress }.abi_encode()));
     }
-    let mut cfg_calls = Vec::with_capacity(n * 2);
-    for r in &reserves {
-        cfg_calls.push((
-            AAVE_V3_POOL,
-            IAaveV3Pool::getConfigurationCall {
-                asset: r.tokenAddress,
-            }
-            .abi_encode(),
-        ));
-    }
-    for r in &reserves {
-        cfg_calls.push((
-            AAVE_ORACLE,
-            IAaveOracle::getAssetPriceCall {
-                asset: r.tokenAddress,
-            }
-            .abi_encode(),
-        ));
-    }
-    let cfg_res = rpc.multicall3(&cfg_calls).await?;
-    let mut infos: Vec<AaveReserveInfo> = Vec::new();
-    for i in 0..n {
-        let Some(cb) = cfg_res.get(i).and_then(|v| v.as_ref()) else {
-            continue;
-        };
-        let Some(pb) = cfg_res.get(n + i).and_then(|v| v.as_ref()) else {
-            continue;
-        };
-        let packed = IAaveV3Pool::getConfigurationCall::abi_decode_returns(cb).unwrap_or(U256::ZERO);
-        let active = ((packed >> 56usize) & U256::from(1u64)) != U256::ZERO;
-        let bonus_bps = u256_to_u64((packed >> 32usize) & U256::from(0xFFFFu64));
-        let decimals = u256_to_u64((packed >> 48usize) & U256::from(0xFFu64)) as u8;
-        let protocol_fee_bps = u256_to_u64((packed >> 152usize) & U256::from(0xFFFFu64));
-        let emode_category = u256_to_u64((packed >> 168usize) & U256::from(0xFFu64));
-        if !active || bonus_bps <= 10_000 {
-            continue;
-        }
+    let res = rpc.multicall3(&calls).await?;
+    let mut out = Vec::new();
+    for (r, pair) in list.iter().zip(res.chunks(2)) {
+        let (Some(rd), Some(pb)) = (&pair[0], &pair[1]) else { continue };
+        // ReserveDataLegacy: word 0 is the packed configuration, word 7 the reserve id.
+        let (Some(cfg), Some(id)) = (rd.get(..32), rd.get(7 * 32..8 * 32)) else { continue };
+        let packed = U256::from_be_slice(cfg);
+        let bits = |shift: usize, mask: u64| u256_to_u64((packed >> shift) & U256::from(mask));
         let price = be_u256(pb);
-        if price.is_zero() {
+        if bits(56, 1) == 0 || price.is_zero() {
             continue;
         }
-        infos.push(AaveReserveInfo {
-            asset: reserves[i].tokenAddress,
-            symbol: reserves[i].symbol.clone(),
-            decimals,
-            bonus_bps,
-            protocol_fee_bps,
-            emode_category,
+        out.push(AaveReserveInfo {
+            asset: r.tokenAddress,
+            symbol: r.symbol.clone(),
+            decimals: bits(48, 0xFF) as u8,
+            bonus_bps: bits(32, 0xFFFF),
+            protocol_fee_bps: bits(152, 0xFFFF),
+            id: u256_to_u64(U256::from_be_slice(id)) as usize,
             price,
         });
     }
-    if infos.is_empty() {
+    Ok(out)
+}
+
+/// Collateral/debt pair with the largest bonus for each liquidatable account.
+pub async fn collect_aave_candidates(
+    rpc: &RpcClient,
+    accounts: &[AaveAccount],
+) -> Result<Vec<AaveCandidate>> {
+    if accounts.is_empty() {
         return Ok(Vec::new());
     }
+    let reserves = aave_reserves(rpc).await?;
 
-    // Skip eMode users (eMode changes collateral price source / bonus)
-    let mut emode_calls = Vec::with_capacity(risky.len());
-    for (_, _, _, addr) in &risky {
-        emode_calls.push((
-            AAVE_V3_POOL,
-            IAaveV3Pool::getUserEModeCall { user: *addr }.abi_encode(),
-        ));
+    // eMode: which category each user is in, then that category's bonus and collateral set.
+    let calls: Vec<_> = accounts
+        .iter()
+        .map(|a| (AAVE_V3_POOL, IAaveV3Pool::getUserEModeCall { user: a.addr }.abi_encode()))
+        .collect();
+    let modes: Vec<Option<u8>> = rpc
+        .multicall3(&calls)
+        .await?
+        .iter()
+        .map(|b| b.as_ref().map(|b| u256_to_u64(be_u256(b)) as u8))
+        .collect();
+    let ids: Vec<u8> = modes.iter().flatten().copied().filter(|m| *m != 0).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut calls = Vec::new();
+    for id in &ids {
+        calls.push((AAVE_V3_POOL, IAaveV3Pool::getEModeCategoryDataCall { id: *id }.abi_encode()));
+        calls.push((AAVE_V3_POOL, IAaveV3Pool::getEModeCategoryCollateralBitmapCall { id: *id }.abi_encode()));
     }
-    let emode_res = rpc.multicall3(&emode_calls).await?;
-    // eMode category data (bonus + priceSource) for categories used by risky users
-    let mut emode_ids: BTreeSet<u64> = BTreeSet::new();
-    let mut risky_emode: Vec<u64> = Vec::with_capacity(risky.len());
-    for (i, _) in risky.iter().enumerate() {
-        let em = emode_res
-            .get(i)
-            .and_then(|v| v.as_ref())
-            .map(|b| u256_to_f64(be_u256(b), 0) as u64)
-            .unwrap_or(0);
-        risky_emode.push(em);
-        if em != 0 {
-            emode_ids.insert(em);
+    let res = rpc.multicall3(&calls).await?;
+    let mut categories: HashMap<u8, (u64, U256)> = HashMap::new();
+    for (id, pair) in ids.iter().zip(res.chunks(2)) {
+        let data = pair[0]
+            .as_ref()
+            .and_then(|b| IAaveV3Pool::getEModeCategoryDataCall::abi_decode_returns(b).ok());
+        if let (Some(d), Some(bitmap)) = (data, &pair[1]) {
+            categories.insert(*id, (d.liquidationBonus as u64, be_u256(bitmap)));
         }
-    }
-    let emode_list: Vec<u64> = emode_ids.into_iter().collect();
-    let mut emode_map: HashMap<u64, (u64, Address)> = HashMap::new();
-    if !emode_list.is_empty() {
-        let mut ecalls = Vec::new();
-        for id in &emode_list {
-            ecalls.push((
-                AAVE_V3_POOL,
-                IAaveV3Pool::getEModeCategoryDataCall { id: *id as u8 }.abi_encode(),
-            ));
-        }
-        let eres = rpc.multicall3(&ecalls).await?;
-        for (i, id) in emode_list.iter().enumerate() {
-            if let Some(b) = eres.get(i).and_then(|v| v.as_ref()) {
-                if let Ok(cat) = IAaveV3Pool::getEModeCategoryDataCall::abi_decode_returns(b) {
-                    let bonus = cat.liquidationBonus as u64;
-                    emode_map.insert(*id, (bonus, cat.priceSource));
-                }
-            }
-        }
-    }
-    let mut active_users: Vec<(f64, f64, String, Address, u64)> = Vec::new();
-    for (i, (hf, debt, u, addr)) in risky.into_iter().enumerate() {
-        let em = risky_emode[i];
-        if em != 0 && !emode_map.contains_key(&em) {
-            eprintln!("[warn] skip Aave eMode user {u}: category {em} data unavailable");
-            continue;
-        }
-        active_users.push((hf, debt, u, addr, em));
-    }
-    if active_users.is_empty() {
-        return Ok(Vec::new());
     }
 
-    // 3) user reserve data for selected users
-    let mut ur_calls = Vec::new();
-    for (_, _, _, addr, _) in &active_users {
-        for info in &infos {
-            ur_calls.push((
+    let mut calls = Vec::with_capacity(accounts.len() * reserves.len());
+    for a in accounts {
+        for r in &reserves {
+            calls.push((
                 AAVE_DATA_PROVIDER,
-                IAaveProtocolDataProvider::getUserReserveDataCall {
-                    asset: info.asset,
-                    user: *addr,
-                }
-                .abi_encode(),
+                IAaveProtocolDataProvider::getUserReserveDataCall { asset: r.asset, user: a.addr }.abi_encode(),
             ));
         }
     }
-    let ur_res = rpc.multicall3(&ur_calls).await?;
-    let per_user = infos.len();
+    let res = rpc.multicall3(&calls).await?;
+    let unit = |d: u8| U256::from(10u64).pow(U256::from(d));
     let mut out = Vec::new();
-
-    for (ui, (hf, total_debt_usd, user_s, borrower, user_emode)) in active_users.into_iter().enumerate() {
-        let mut emode_price_source = Address::ZERO;
-        let mut emode_bonus_bps: Option<u64> = None;
-        if user_emode != 0 {
-            if let Some((bonus, ps)) = emode_map.get(&user_emode) {
-                emode_bonus_bps = Some(*bonus);
-                emode_price_source = *ps;
-            }
-            if emode_price_source != Address::ZERO {
-                // Non-zero eMode priceSource: skip for safety (rare stablecoin eMode)
-                eprintln!("[warn] skip Aave eMode user {user_s}: non-zero priceSource");
-                continue;
-            }
-        }
-        let base = ui * per_user;
-        let mut best_debt: Option<(f64, usize, U256, U256)> = None; // (usd, idx, variable_debt, total_debt_asset)
-        let mut best_coll: Option<(f64, usize, U256)> = None; // (usd, idx, balance)
-        for (j, info) in infos.iter().enumerate() {
-            let Some(rb) = ur_res.get(base + j).and_then(|v| v.as_ref()) else {
-                continue;
+    for ((a, mode), rows) in accounts.iter().zip(&modes).zip(res.chunks(reserves.len().max(1))) {
+        // With an unknown eMode the bonus is unknown, and a wrong one makes the swap revert.
+        let Some(mode) = mode else { continue };
+        let category = match mode {
+            0 => None,
+            m => match categories.get(m) {
+                Some(c) => Some(c),
+                None => {
+                    eprintln!("[warn] Aave {}: eMode {m} 数据读取失败，跳过", short_addr(&a.user));
+                    continue;
+                }
+            },
+        };
+        let rows: Vec<_> = reserves
+            .iter()
+            .zip(rows)
+            .filter_map(|(r, b)| {
+                let d = IAaveProtocolDataProvider::getUserReserveDataCall::abi_decode_returns(b.as_ref()?).ok()?;
+                Some((r, d))
+            })
+            .collect();
+        let mut best: Option<(f64, AaveCandidate)> = None;
+        for (c, cd) in rows.iter().filter(|(_, d)| d.usageAsCollateralEnabled && !d.currentATokenBalance.is_zero()) {
+            let bonus = match category {
+                Some((bonus, bitmap)) if bitmap.bit(c.id) => *bonus,
+                _ => c.bonus_bps,
             };
-            let Ok(d) = IAaveProtocolDataProvider::getUserReserveDataCall::abi_decode_returns(rb)
-            else {
+            if bonus <= 10_000 {
                 continue;
-            };
-            let var_debt = U256::from(d.currentVariableDebt);
-            let stable_debt = U256::from(d.currentStableDebt);
-            let total_asset_debt = var_debt + stable_debt;
-            let price_usd = u256_to_f64(info.price, 8);
-            let debt_usd = u256_to_f64(total_asset_debt, info.decimals) * price_usd;
-            if debt_usd > 0.0 {
-                if best_debt.as_ref().map(|x| debt_usd > x.0).unwrap_or(true) {
-                    best_debt = Some((debt_usd, j, var_debt, total_asset_debt));
+            }
+            for (d, dd) in rows.iter().filter(|(_, d)| !d.currentVariableDebt.is_zero()) {
+                if d.asset == c.asset {
+                    continue;
+                }
+                let terms = AaveTerms {
+                    hf: a.hf_wad,
+                    total_debt_base: a.debt_base,
+                    debt: dd.currentVariableDebt,
+                    debt_price: d.price,
+                    debt_unit: unit(d.decimals),
+                    coll: cd.currentATokenBalance,
+                    coll_price: c.price,
+                    coll_unit: unit(c.decimals),
+                    bonus_bps: U256::from(bonus),
+                    fee_bps: U256::from(c.protocol_fee_bps),
+                };
+                let Some(size) = terms.size(10_000) else { continue };
+                let gain = u256_to_f64(size.received, c.decimals) * u256_to_f64(c.price, 8)
+                    - u256_to_f64(size.repaid, d.decimals) * u256_to_f64(d.price, 8);
+                if best.as_ref().is_none_or(|(g, _)| gain > *g) {
+                    best = Some((
+                        gain,
+                        AaveCandidate {
+                            user: a.user.clone(),
+                            borrower: a.addr,
+                            collateral_asset: c.asset,
+                            debt_asset: d.asset,
+                            coll_symbol: c.symbol.clone(),
+                            debt_symbol: d.symbol.clone(),
+                            coll_dec: c.decimals,
+                            debt_dec: d.decimals,
+                            hf: a.hf,
+                            debt_usd: u256_to_f64(a.debt_base, 8),
+                            terms,
+                        },
+                    ));
                 }
             }
-            let bal = U256::from(d.currentATokenBalance);
-            let coll_usd = u256_to_f64(bal, info.decimals) * price_usd;
-            if d.usageAsCollateralEnabled && coll_usd > 0.0 {
-                if best_coll.as_ref().map(|x| coll_usd > x.0).unwrap_or(true) {
-                    best_coll = Some((coll_usd, j, bal));
-                }
-            }
         }
-        let (Some((_, di, var_debt, total_asset_debt)), Some((coll_usd, ci, coll_bal))) =
-            (best_debt, best_coll)
-        else {
-            continue;
-        };
-        let debt_info = &infos[di];
-        let coll_info = &infos[ci];
-        if debt_info.asset == coll_info.asset || var_debt.is_zero() {
-            continue;
-        }
-        // Aave close factor: 100% if HF <= 0.95 else 50%
-        let close_pct: u64 = if hf <= 0.95 { 100 } else { 50 };
-        let max_by_close = (total_asset_debt * U256::from(close_pct)) / U256::from(100u64);
-        let debt_to_cover = var_debt.min(max_by_close);
-        if debt_to_cover.is_zero() {
-            continue;
-        }
-        // Exact Aave V3 _calculateAvailableCollateralToLiquidate math
-        let coll_unit = U256::from(10u128.pow(coll_info.decimals as u32));
-        let debt_unit = U256::from(10u128.pow(debt_info.decimals as u32));
-        let base_coll = (debt_info.price * debt_to_cover * coll_unit)
-            / (coll_info.price * debt_unit);
-        let bonus_bps = if user_emode != 0 && coll_info.emode_category == user_emode {
-            emode_bonus_bps.unwrap_or(coll_info.bonus_bps)
-        } else {
-            coll_info.bonus_bps
-        };
-        let max_coll = percent_mul(base_coll, bonus_bps);
-        let collateral_amount = max_coll.min(coll_bal);
-        let bonus_collateral =
-            collateral_amount.saturating_sub(percent_div(collateral_amount, bonus_bps));
-        let protocol_fee = percent_mul(bonus_collateral, coll_info.protocol_fee_bps);
-        let received = collateral_amount.saturating_sub(protocol_fee);
-        // 0.01% safety margin for integer rounding differences
-        let expected_collateral = (received * U256::from(9999u64)) / U256::from(10_000u64);
-        if expected_collateral.is_zero() {
-            continue;
-        }
-        // Cache token metadata
-        let dk = format!("{:#x}", debt_info.asset).to_ascii_lowercase();
-        let ck = format!("{:#x}", coll_info.asset).to_ascii_lowercase();
-        token_cache.entry(dk).or_insert(TokenMeta {
-            symbol: debt_info.symbol.clone(),
-            decimals: debt_info.decimals,
-        });
-        token_cache.entry(ck).or_insert(TokenMeta {
-            symbol: coll_info.symbol.clone(),
-            decimals: coll_info.decimals,
-        });
-        out.push(AaveCandidate {
-            user: user_s,
-            borrower,
-            collateral_asset: coll_info.asset,
-            debt_asset: debt_info.asset,
-            coll_symbol: coll_info.symbol.clone(),
-            debt_symbol: debt_info.symbol.clone(),
-            coll_dec: coll_info.decimals,
-            debt_dec: debt_info.decimals,
-            debt_to_cover,
-            expected_collateral,
-            liquidation_bonus_bps: bonus_bps,
-            hf,
-            debt_usd: total_debt_usd,
-            coll_usd,
-            status: classify_hf(hf, hf_threshold),
-        });
+        out.extend(best.map(|(_, c)| c));
     }
-    out.sort_by(|a, b| a.hf.partial_cmp(&b.hf).unwrap_or(std::cmp::Ordering::Equal));
     Ok(out)
 }
 
@@ -1042,4 +1045,57 @@ pub async fn run_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// $`debt` of a 6-decimal $1 token against `coll` WETH at $2000; 5% bonus, 10% fee on it.
+    fn terms(debt: u64, coll_usd: u64, hf_pct: u64) -> AaveTerms {
+        let e8 = U256::from(100_000_000u64);
+        let wad = U256::from(WAD);
+        AaveTerms {
+            hf: wad * U256::from(hf_pct) / U256::from(100u64),
+            total_debt_base: U256::from(debt) * e8,
+            debt: U256::from(debt) * U256::from(1_000_000u64),
+            debt_price: e8,
+            debt_unit: U256::from(1_000_000u64),
+            coll: U256::from(coll_usd) * wad / U256::from(2000u64),
+            coll_price: U256::from(2000u64) * e8,
+            coll_unit: wad,
+            bonus_bps: U256::from(10_500u64),
+            fee_bps: U256::from(1000u64),
+        }
+    }
+    fn usd6(v: u64) -> U256 {
+        U256::from(v) * U256::from(1_000_000u64)
+    }
+
+    #[test]
+    fn aave_small_positions_are_closed_in_full() {
+        let s = terms(1500, 1900, 98).size(10_000).unwrap();
+        assert_eq!(s.repaid, usd6(1500));
+        assert!(s.debt_to_cover > s.repaid); // room for interest, so no dust is left
+        assert!(terms(1500, 1900, 98).size(5_000).is_none()); // would leave dust
+    }
+
+    #[test]
+    fn aave_large_positions_are_limited_to_half_unless_deeply_under_water() {
+        assert_eq!(terms(10_000, 12_000, 98).size(10_000).unwrap().repaid, usd6(5_000));
+        assert_eq!(terms(10_000, 12_000, 94).size(10_000).unwrap().repaid, usd6(10_000));
+        // Half of the total debt, not of this reserve's debt.
+        let mut t = terms(10_000, 30_000, 98);
+        t.total_debt_base *= U256::from(2u64);
+        assert_eq!(t.size(10_000).unwrap().repaid, usd6(10_000));
+    }
+
+    #[test]
+    fn aave_repayment_shrinks_when_collateral_runs_out() {
+        // $1050 of collateral pays for $1000 of debt at a 5% bonus.
+        let s = terms(5_000, 1_050, 20).size(10_000).unwrap();
+        assert_eq!(s.repaid, usd6(1000));
+        // 10% of the $50 bonus goes to the protocol: $1045 at $2000 each.
+        assert_eq!(s.received, U256::from(WAD) * U256::from(1045u64) / U256::from(2000u64));
+    }
 }

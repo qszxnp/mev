@@ -7,7 +7,7 @@ for f in /tmp/mev_liq.pid /tmp/mev_arb.pid; do
 done
 sleep 1
 # Rust 清算套利程序（Morpho + Aave，实盘；主日志 logs/liq_run.log）
-nohup ./bot-rs/target/release/mev-bot liq-bot --interval 3 --lookback 3500 --min-net-usd 0.50 >> logs/liq_run.log 2>&1 &
+nohup ./bot-rs/target/release/mev-bot liq-bot --min-net-usd 0.50 >> logs/liq_run.log 2>&1 &
 echo $! > /tmp/mev_liq.pid
 # ABA 探针套利猎手（日志写入 logs/arb_run.log；标准输出/错误另存以便排查）
 nohup .venv/bin/python -u probe_hunter.py >> logs/arb_stdout.log 2>&1 &

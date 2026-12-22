@@ -5,6 +5,7 @@ mod config;
 mod cycle_bot;
 mod liquidation_bot;
 mod liquidation_monitor;
+mod live;
 mod math;
 mod mev_share;
 mod pool_monitor;
@@ -122,21 +123,23 @@ enum Commands {
     LiqBot {
         #[arg(long)]
         rpc: Option<String>,
-        #[arg(long, default_value_t = 3500)]
+        /// How many blocks of borrow logs to read back at startup (old blocks need an archive node)
+        #[arg(long, default_value_t = 120)]
         lookback: u64,
-        #[arg(long, default_value_t = 12)]
-        interval: u64,
+        /// Also quote positions close to liquidation, without executing them
         #[arg(long)]
         check_near: bool,
         #[arg(long, default_value_t = 6)]
         max_quotes: usize,
+        /// Share of the net surplus paid to the block builder
         #[arg(long, default_value_t = 0.5)]
         bribe_ratio: f64,
         /// Minimum net profit in USD required to send a liquidation bundle
         #[arg(long, default_value_t = 0.50)]
         min_net_usd: f64,
-        #[arg(long, default_value_t = 550_000)]
-        est_gas: u64,
+        /// Live mode stops after this many transactions reverted on chain
+        #[arg(long, default_value_t = 3)]
+        max_reverts: u32,
         #[arg(long)]
         once: bool,
     },
@@ -256,29 +259,24 @@ async fn main() -> Result<()> {
         Commands::LiqBot {
             rpc,
             lookback,
-            interval,
             check_near,
             max_quotes,
             bribe_ratio,
             min_net_usd,
-            est_gas,
+            max_reverts,
             once,
         } => {
-            let url = rpc.unwrap_or_else(|| cfg.rpc_http_url.clone());
-            let client = RpcClient::new(url)?;
-            liquidation_bot::run_loop(
-                &client,
-                &cfg,
-                lookback,
-                interval,
+            let client = RpcClient::new(rpc.unwrap_or_else(|| cfg.rpc_http_url.clone()))?;
+            let opts = liquidation_bot::Options {
                 check_near,
-                max_quotes,
+                max_quotes: max_quotes.max(1),
                 bribe_ratio,
-                min_net_usd,
-                est_gas,
+                min_net_usd: min_net_usd.max(0.0),
+                lookback,
+                max_reverts: max_reverts.max(1),
                 once,
-            )
-            .await
+            };
+            liquidation_bot::run(&client, &cfg, &opts).await
         }
     }
 }

@@ -1,36 +1,59 @@
+//! Morpho Blue and Aave V3 liquidations on the deployed `LiquidationExecutor`.
+//!
+//! Per block: find positions whose health factor is below 1, size the liquidation by the
+//! protocol's own rules, quote the collateral sale on KyberSwap, measure the real profit with
+//! `eth_call`, and only then submit a private bundle. New borrowers are learned from event logs.
+
 use crate::abi::{
-    AaveLiqPlan, IAaveOracle, IERC20Meta, ILiquidationExecutor, IUniswapV2Pair, IWETH9,
-    MorphoLiqPlan, AAVE_ORACLE, KYBER_ROUTER_V2, WETH,
+    AaveLiqPlan, IAaveOracle, IERC20Meta, ILiquidationExecutor, IWETH9, MorphoLiqPlan, AAVE_ORACLE,
+    AAVE_V3_POOL, KYBER_ROUTER_V2, MORPHO_BLUE, WETH,
 };
 use crate::bundle::{sign_eip1559_tx, FlashbotsBundleClient};
 use crate::config::Config;
 use crate::liquidation_monitor::{
-    collect_aave_candidates, collect_morpho_positions, discover_resilient, load_token_cache,
-    load_watchlist, save_token_cache, save_watchlist, scan_aave_positions, short_addr,
-    AaveCandidate, MorphoCandidate,
+    aave_accounts, collect_aave_candidates, collect_morpho_positions, discover_resilient,
+    load_token_cache, load_watchlist, push_recent, save_token_cache, save_watchlist, short_addr,
+    AaveCandidate, MorphoCandidate, TokenCache, Watchlist, WATCHLIST_CAP,
 };
-use crate::math::u256_to_f64;
-use crate::rpc::{parse_hex_u256, RpcClient};
-use alloy_primitives::{address, keccak256, Address, Bytes, U256};
+use crate::live::{follow_heads, single_instance, wallet_problems, Head, EXIT_NEEDS_ATTENTION};
+use crate::math::{u256_to_f64, ORACLE_PRICE_SCALE, WAD};
+use crate::rpc::{parse_hex_u256, parse_hex_u64, RpcClient};
+use alloy_primitives::{keccak256, Address, Bytes, U256};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
-const KYBER_BASE_URL: &str = "https://aggregator-api.kyberswap.com/ethereum/api/v1";
-/// Uniswap V2 USDC/WETH pair (token0=USDC 6d, token1=WETH 18d) for ETH/USD pricing.
-const UNI_USDC_WETH: Address = address!("b4e16d0168e52d35cacd2c6185b44281ec28c9dc");
+const KYBER_API: &str = "https://aggregator-api.kyberswap.com/ethereum/api/v1";
+const MORPHO_API: &str = "https://api.morpho.org/graphql";
+/// Positions below this health factor are checked every block, the rest once per `COLD_BLOCKS`.
+const HOT_HF: f64 = 1.08;
+const COLD_BLOCKS: u64 = 50;
+/// How long a position that could not be liquidated profitably is left alone.
+const COOLDOWN_BLOCKS: u64 = 10;
+const DISCOVERY_BLOCKS: u64 = 5;
+const API_REFRESH: Duration = Duration::from_secs(1800);
+const SUMMARY_BLOCKS: u64 = 300;
+/// The same signed transaction is offered for this many consecutive blocks.
+const TARGET_BLOCKS: u64 = 2;
+/// Shares of the allowed amount to try: a large sale can move the price more than the bonus.
+const SIZES_BPS: [u64; 3] = [10_000, 4_000, 1_500];
+const SCAN_TIMEOUT: Duration = Duration::from_secs(40);
 
-fn json_f64(v: &Value, key: &str) -> Option<f64> {
-    v.get(key).and_then(|x| {
-        x.as_str()
-            .and_then(|s| s.parse::<f64>().ok())
-            .or_else(|| x.as_f64())
-    })
+pub struct Options {
+    pub check_near: bool,
+    pub max_quotes: usize,
+    pub bribe_ratio: f64,
+    pub min_net_usd: f64,
+    pub lookback: u64,
+    pub max_reverts: u32,
+    pub once: bool,
 }
 
 fn f64_to_wei(v: f64) -> U256 {
@@ -53,60 +76,18 @@ fn usd_to_token_raw(usd: f64, price_usd: f64, decimals: u8) -> U256 {
     U256::from_str_radix(&s, 10).unwrap_or(U256::ZERO)
 }
 
-fn bytes_to_u256(b: &[u8]) -> U256 {
-    if b.len() >= 32 {
-        U256::from_be_slice(&b[..32])
-    } else {
-        U256::ZERO
-    }
-}
-
-/// Spot ETH price in USD from Uniswap V2 USDC/WETH reserves (no external API).
-async fn eth_price_usd(rpc: &RpcClient) -> Option<f64> {
-    let data = IUniswapV2Pair::getReservesCall {}.abi_encode();
-    let bytes = rpc.eth_call_raw(None, UNI_USDC_WETH, &data).await.ok()?;
-    let r = IUniswapV2Pair::getReservesCall::abi_decode_returns(&bytes).ok()?;
-    let usdc = u256_to_f64(U256::from(r.reserve0), 6);
-    let weth = u256_to_f64(U256::from(r.reserve1), 18);
-    if weth <= 0.0 || usdc <= 0.0 {
-        None
-    } else {
-        Some(usdc / weth)
-    }
-}
-
-async fn token_price_usd(rpc: &RpcClient, token: Address, eth_usd: f64) -> f64 {
-    if token == WETH {
-        return eth_usd;
-    }
-    if let Ok(raw) = rpc
-        .eth_call_raw(
-            None,
-            AAVE_ORACLE,
-            &IAaveOracle::getAssetPriceCall { asset: token }.abi_encode(),
-        )
-        .await
-    {
-        if raw.len() >= 32 {
-            let p = u256_to_f64(bytes_to_u256(&raw), 8);
-            if p > 0.0 {
-                return p;
-            }
-        }
-    }
-    0.0
-}
 
 async fn kyber_get_route(
     http: &Client,
+    base: &str,
     token_in: Address,
     token_out: Address,
     amount_in: U256,
 ) -> Option<Value> {
     let url = format!(
-        "{KYBER_BASE_URL}/routes?tokenIn={token_in:#x}&tokenOut={token_out:#x}&amountIn={amount_in}"
+        "{base}/routes?tokenIn={token_in:#x}&tokenOut={token_out:#x}&amountIn={amount_in}"
     );
-    for _ in 0..3 {
+    for _ in 0..2 {
         let resp = match http.get(&url).send().await {
             Ok(r) => r,
             Err(_) => {
@@ -123,13 +104,14 @@ async fn kyber_get_route(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     None
 }
 
 async fn kyber_build_calldata(
     http: &Client,
+    base: &str,
     route_summary: &Value,
     sender_and_recipient: Address,
     slippage_bps: u64,
@@ -148,9 +130,9 @@ async fn kyber_build_calldata(
         "enableGasEstimation": false,
         "source": "mev-bot-liq",
     });
-    for _ in 0..3 {
+    for _ in 0..2 {
         let resp = match http
-            .post(format!("{KYBER_BASE_URL}/route/build"))
+            .post(format!("{base}/route/build"))
             .json(&body)
             .send()
             .await
@@ -179,24 +161,9 @@ async fn kyber_build_calldata(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     None
-}
-
-async fn wait_receipt(rpc: &RpcClient, tx_hash: &str, timeout_secs: u64) -> Option<Value> {
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(timeout_secs) {
-        if let Ok(Some(rc)) = rpc.transaction_receipt(tx_hash).await {
-            return Some(rc);
-        }
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-    }
-    None
-}
-
-fn receipt_field_u256(rc: &Value, key: &str) -> U256 {
-    rc.get(key).and_then(parse_hex_u256).unwrap_or(U256::ZERO)
 }
 
 /// Send an owner transaction (sweep profit etc.) and wait for it to be mined.
@@ -230,863 +197,949 @@ async fn send_owner_tx(
     Ok(h)
 }
 
-async fn sweep_token(
-    rpc: &RpcClient,
-    cfg: &Config,
-    signer: &PrivateKeySigner,
-    executor_addr: Address,
-    token: Address,
-    symbol: &str,
-    decimals: u8,
-) {
-    let bal_bytes = match rpc
-        .eth_call_raw(
-            None,
-            token,
-            &IERC20Meta::balanceOfCall {
-                account: executor_addr,
+async fn wait_receipt(rpc: &RpcClient, tx_hash: &str, timeout_secs: u64) -> Option<Value> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(timeout_secs) {
+        if let Ok(Some(rc)) = rpc.transaction_receipt(tx_hash).await {
+            return Some(rc);
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
+    None
+}
+
+
+enum Position {
+    Morpho(Box<MorphoCandidate>),
+    Aave(Box<AaveCandidate>),
+}
+
+/// One way to liquidate a position: how much is repaid and how much collateral comes back.
+#[derive(Clone, Copy, Debug)]
+struct Size {
+    share_bps: u64,
+    repaid: U256,
+    received: U256,
+    /// Aave only: `debtToCover`.
+    cover: U256,
+}
+
+struct Money {
+    min_profit: U256,
+    bribe: U256,
+    unwrap: bool,
+}
+
+impl Position {
+    fn key(&self) -> &str {
+        match self {
+            Position::Morpho(c) => &c.key,
+            Position::Aave(c) => &c.user,
+        }
+    }
+    fn hf(&self) -> f64 {
+        match self {
+            Position::Morpho(c) => c.hf,
+            Position::Aave(c) => c.hf,
+        }
+    }
+    fn collateral(&self) -> (Address, &str, u8) {
+        match self {
+            Position::Morpho(c) => (c.col_tok, &c.col_symbol, c.col_dec),
+            Position::Aave(c) => (c.collateral_asset, &c.coll_symbol, c.coll_dec),
+        }
+    }
+    fn loan(&self) -> (Address, &str, u8) {
+        match self {
+            Position::Morpho(c) => (c.loan_tok, &c.loan_symbol, c.loan_dec),
+            Position::Aave(c) => (c.debt_asset, &c.debt_symbol, c.debt_dec),
+        }
+    }
+    fn describe(&self) -> String {
+        let (venue, who) = match self {
+            Position::Morpho(c) => ("Morpho", &c.borrower_str),
+            Position::Aave(c) => ("Aave", &c.user),
+        };
+        format!(
+            "{venue} {}/{} {} HF={:.4}",
+            self.collateral().1,
+            self.loan().1,
+            short_addr(who),
+            self.hf()
+        )
+    }
+
+    fn size(&self, share_bps: u64) -> Option<Size> {
+        match self {
+            Position::Morpho(c) => morpho_size(c, share_bps),
+            Position::Aave(c) => c.terms.size(share_bps).map(|s| Size {
+                share_bps,
+                repaid: s.repaid,
+                // The oracle price and rounding can shift by a hair before inclusion, and
+                // swapping more than was received reverts.
+                received: s.received - s.received / U256::from(10_000u64),
+                cover: s.debt_to_cover,
+            }),
+        }
+    }
+
+    /// Value gained at oracle prices before selling the collateral, in loan tokens.
+    fn oracle_gain(&self, size: &Size) -> f64 {
+        let dec = self.loan().2;
+        let value = match self {
+            Position::Morpho(c) => size.received * c.oracle_price / U256::from(ORACLE_PRICE_SCALE),
+            Position::Aave(c) => {
+                size.received * c.terms.coll_price * c.terms.debt_unit
+                    / (c.terms.debt_price * c.terms.coll_unit)
+            }
+        };
+        u256_to_f64(value, dec) - u256_to_f64(size.repaid, dec)
+    }
+
+    fn calldata(&self, size: &Size, router: Address, swap: &Bytes, money: &Money, deadline: u64) -> Vec<u8> {
+        match self {
+            Position::Morpho(c) => {
+                let whole = size.share_bps == 10_000 && c.use_repaid_shares;
+                ILiquidationExecutor::liquidateMorphoCall {
+                    plan: MorphoLiqPlan {
+                        params: c.market_params.clone(),
+                        borrower: c.borrower,
+                        seizedAssets: if whole { U256::ZERO } else { size.received },
+                        repaidShares: if whole { c.borrow_shares } else { U256::ZERO },
+                        swapRouter: router,
+                        swapCalldata: swap.clone(),
+                        minProfit: money.min_profit,
+                        bribeWei: money.bribe,
+                        deadline: U256::from(deadline),
+                        unwrapWethForBribe: money.unwrap,
+                    },
+                }
+                .abi_encode()
+            }
+            Position::Aave(c) => ILiquidationExecutor::liquidateAaveCall {
+                plan: AaveLiqPlan {
+                    collateralAsset: c.collateral_asset,
+                    debtAsset: c.debt_asset,
+                    borrower: c.borrower,
+                    debtToCover: size.cover,
+                    swapRouter: router,
+                    swapCalldata: swap.clone(),
+                    minProfit: money.min_profit,
+                    bribeWei: money.bribe,
+                    deadline: U256::from(deadline),
+                    unwrapWethForBribe: money.unwrap,
+                },
             }
             .abi_encode(),
-        )
-        .await
-    {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-    let bal = IERC20Meta::balanceOfCall::abi_decode_returns(&bal_bytes).unwrap_or(U256::ZERO);
-    if bal.is_zero() {
-        return;
-    }
-    let data = ILiquidationExecutor::withdrawERC20Call {
-        token,
-        to: signer.address(),
-        amount: bal,
-    }
-    .abi_encode();
-    match send_owner_tx(rpc, cfg, signer, executor_addr, data, 150_000).await {
-        Ok(h) => println!(
-            "    [利润提取] {} {} 从执行合约提到钱包 tx={}",
-            u256_to_f64(bal, decimals),
-            symbol,
-            h
-        ),
-        Err(e) => {
-            println!("    [利润提取] 提取失败(资金仍在执行合约): {e:#}");
-            return;
-        }
-    }
-    if token == WETH {
-        let wdata = IWETH9::withdrawCall { wad: bal }.abi_encode();
-        match send_owner_tx(rpc, cfg, signer, WETH, wdata, 100_000).await {
-            Ok(h) => println!("    [利润提取] WETH 解包为 ETH tx={h}"),
-            Err(e) => println!("    [利润提取] WETH 解包失败: {e:#}"),
         }
     }
 }
 
-async fn submit_and_wait(
-    rpc: &RpcClient,
-    cfg: &Config,
-    bundle_client: &FlashbotsBundleClient,
-    signer: &PrivateKeySigner,
-    executor_addr: Address,
-    tx_data: Vec<u8>,
-    gas_limit: u64,
-    max_fee: U256,
-    bribe_wei: U256,
-    target_block: u64,
-    loan_tok: Address,
-    loan_symbol: &str,
+/// Morpho allows any amount. Closing everything goes by debt shares, a part by collateral.
+fn morpho_size(c: &MorphoCandidate, share_bps: u64) -> Option<Size> {
+    let received = c.est_seized_col * U256::from(share_bps) / U256::from(10_000u64);
+    if received.is_zero() {
+        return None;
+    }
+    let repaid = if share_bps == 10_000 {
+        c.est_repaid_loan
+    } else {
+        let value = (received * c.oracle_price).div_ceil(U256::from(ORACLE_PRICE_SCALE));
+        (value * U256::from(WAD)).div_ceil(c.lif)
+    };
+    Some(Size { share_bps, repaid, received, cover: U256::ZERO })
+}
+
+/// How to pay the builder and what the contract must check, given the simulated profit.
+#[derive(Debug, PartialEq)]
+struct Split {
+    /// Paid by the contract out of WETH profit.
+    bribe: U256,
+    /// Paid by the wallet as priority fee, when the profit is in another token.
+    tip_per_gas: U256,
+    min_profit: U256,
+    net_usd: f64,
+}
+
+/// `None` when the profit does not cover gas plus `min_net_usd`.
+#[allow(clippy::too_many_arguments)]
+fn split(
+    profit: U256,
     loan_dec: u8,
-    coll_tok: Address,
-    coll_symbol: &str,
-    coll_dec: u8,
-    profit_token: U256,
+    loan_usd: f64,
     eth_usd: f64,
-) -> Result<()> {
-    let nonce = rpc.tx_count_pending(signer.address()).await?;
-    let max_fee_u128: u128 = max_fee.try_into().unwrap_or(1_000_000_000);
-    let max_priority = if bribe_wei.is_zero() {
-        50_000_000u128 // 0.05 gwei
-    } else {
-        0u128
-    };
-    let raw_tx = sign_eip1559_tx(
-        &cfg.executor_private_key,
-        cfg.chain_id,
-        nonce,
-        executor_addr,
-        U256::ZERO,
-        gas_limit,
-        max_fee_u128,
-        max_priority,
-        Bytes::from(tx_data),
-    )?;
-    let raw_bytes = alloy_primitives::hex::decode(raw_tx.trim_start_matches("0x")).unwrap_or_default();
-    let tx_hash = format!("{:#x}", keccak256(&raw_bytes));
-    println!(
-        "    [套利执行] 提交私有Bundle tx={} targetBlock={} nonce={} bribeWei={}",
-        tx_hash, target_block, nonce, bribe_wei
-    );
-    let results = bundle_client
-        .send_bundle_to_relays(&cfg.relay_urls, &[raw_tx], target_block, None)
-        .await;
-    for (url, res) in results {
-        match res {
-            Ok(v) => println!("    [Relay] {url}: {v}"),
-            Err(e) => println!("    [Relay] {url} 提交失败: {e:#}"),
-        }
+    loan_is_weth: bool,
+    gas: u64,
+    gas_price: U256,
+    min_net_usd: f64,
+    bribe_ratio: f64,
+) -> Option<Split> {
+    let profit_usd = u256_to_f64(profit, loan_dec) * loan_usd;
+    let gas_usd = u256_to_f64(U256::from(gas) * gas_price, 18) * eth_usd;
+    let surplus = profit_usd - gas_usd - min_net_usd;
+    if !surplus.is_finite() || surplus <= 0.0 || eth_usd <= 0.0 || loan_usd <= 0.0 {
+        return None;
     }
-    if let Some(rc) = wait_receipt(rpc, &tx_hash, 32).await {
-        let status = receipt_field_u256(&rc, "status");
-        let gas_used = receipt_field_u256(&rc, "gasUsed");
-        let eff_price = receipt_field_u256(&rc, "effectiveGasPrice");
-        let gas_fee_eth = u256_to_f64(gas_used * eff_price, 18);
-        if status == U256::from(1u64) {
-            let profit_human = u256_to_f64(profit_token, loan_dec);
-            let price = token_price_usd(rpc, loan_tok, eth_usd).await;
-            let price = if price > 0.0 { price } else { 0.0 };
-            println!(
-                "    [套利结果] ✅ 清算成功! tx={} block={} gasUsed={} gasFee={:.8} ETH 预计利润={:.6} {} (~${:.2})",
-                tx_hash,
-                receipt_field_u256(&rc, "blockNumber"),
-                gas_used,
-                gas_fee_eth,
-                profit_human,
-                loan_symbol,
-                profit_human * price
-            );
-            sweep_token(rpc, cfg, signer, executor_addr, loan_tok, loan_symbol, loan_dec).await;
-            if coll_tok != loan_tok {
-                sweep_token(rpc, cfg, signer, executor_addr, coll_tok, coll_symbol, coll_dec).await;
+    let bribe_usd = surplus * bribe_ratio.clamp(0.0, 0.95);
+    let bribe_wei = f64_to_wei(bribe_usd / eth_usd);
+    let min_profit = usd_to_token_raw(gas_usd + min_net_usd + bribe_usd, loan_usd, loan_dec).min(profit);
+    let (bribe, tip) = if loan_is_weth {
+        (bribe_wei.min(min_profit), U256::ZERO)
+    } else {
+        (U256::ZERO, bribe_wei / U256::from(gas.max(1)))
+    };
+    Some(Split { bribe, tip_per_gas: tip, min_profit, net_usd: surplus - bribe_usd + min_net_usd })
+}
+
+#[derive(Default)]
+struct Stats {
+    blocks: u64,
+    failed_blocks: u64,
+    found: u64,
+    verified: u64,
+    sent: u64,
+    mined: u64,
+    reverted: u32,
+    missed: u64,
+}
+
+struct Bot<'a> {
+    rpc: &'a RpcClient,
+    log_rpc: RpcClient,
+    cfg: &'a Config,
+    opts: &'a Options,
+    live: bool,
+    http: Client,
+    kyber: String,
+    bundles: FlashbotsBundleClient,
+    executor: Option<Address>,
+    from: Option<Address>,
+    watch: Watchlist,
+    tokens: TokenCache,
+    /// Last known health factor of each watched position.
+    health: HashMap<String, f64>,
+    /// Position -> block until which it is ignored.
+    cooldown: HashMap<String, u64>,
+    prices: HashMap<Address, f64>,
+    heads: Option<watch::Receiver<Head>>,
+    last_api: Option<Instant>,
+    stats: Stats,
+}
+
+impl Bot<'_> {
+    fn head(&self) -> Option<Head> {
+        self.heads.as_ref().map(|rx| *rx.borrow()).filter(|h| h.number > 0)
+    }
+
+    async fn latest(&self, seen: Head) -> Result<Head> {
+        match self.head() {
+            Some(h) if h.number >= seen.number => Ok(h),
+            _ => {
+                let (number, base_fee) = self.rpc.latest_block_and_base_fee().await?;
+                Ok(Head { number, base_fee })
             }
-        } else {
-            println!(
-                "    [套利结果] ❌ 交易上链但回滚 tx={} gasUsed={} 损失Gas={:.8} ETH",
-                tx_hash, gas_used, gas_fee_eth
-            );
         }
-    } else {
-        println!("    [套利结果] ⏳ Bundle 未在目标区块被打包（未消耗Gas），继续监控");
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_morpho(
-    http: &Client,
-    rpc: &RpcClient,
-    cfg: &Config,
-    bundle_client: &FlashbotsBundleClient,
-    cand: &MorphoCandidate,
-    latest_block: u64,
-    base_fee: U256,
-    eth_usd: f64,
-    check_only_mode: bool,
-    bribe_ratio: f64,
-    min_net_usd: f64,
-    est_gas_units: u64,
-) -> Result<()> {
-    let pair = format!("{}/{}", cand.col_symbol, cand.loan_symbol);
-    let Some(route) =
-        kyber_get_route(http, cand.col_tok, cand.loan_tok, cand.est_seized_col).await
-    else {
-        println!(
-            "  [跳过] {pair:<18} {} HF={:.4} | 无 KyberSwap 兑换路由",
-            short_addr(&cand.borrower_str),
-            cand.hf
-        );
-        return Ok(());
-    };
-    let quote_out = route
-        .get("amountOut")
-        .and_then(|v| v.as_str())
-        .and_then(|s| U256::from_str_radix(s, 10).ok())
-        .unwrap_or(U256::ZERO);
-    let out_human = u256_to_f64(quote_out, cand.loan_dec);
-    let seized_human = u256_to_f64(cand.est_seized_col, cand.col_dec);
-    let debt_human = u256_to_f64(cand.est_repaid_loan, cand.loan_dec);
-    let mut loan_price = token_price_usd(rpc, cand.loan_tok, eth_usd).await;
-    if loan_price <= 0.0 {
-        let out_usd = json_f64(&route, "amountOutUsd").unwrap_or(0.0);
-        if out_human > 0.0 && out_usd > 0.0 {
-            loan_price = out_usd / out_human;
-        }
-    }
-    if loan_price <= 0.0 {
-        loan_price = 1.0;
-    }
-    let quote_pnl_usd = (out_human - debt_human) * loan_price;
-    let tag = if cand.hf < 1.0 { "发现清算机会" } else { "接近清算报价" };
-    println!(
-        "  [{tag}] {pair:<18} 借款人={} HF={:.4} | 没收={:.4} {} 预计换得={:.4} {} 需偿还≈{:.4} {} | 报价毛利≈{:+.4} {} (~${:+.2})",
-        short_addr(&cand.borrower_str),
-        cand.hf,
-        seized_human,
-        cand.col_symbol,
-        out_human,
-        cand.loan_symbol,
-        debt_human,
-        cand.loan_symbol,
-        out_human - debt_human,
-        cand.loan_symbol,
-        quote_pnl_usd
-    );
-    if check_only_mode || cand.hf >= 1.0 {
-        return Ok(());
-    }
-    if quote_pnl_usd <= 0.0 {
-        println!("    [跳过] 聚合器报价毛利为负，无法覆盖偿还，放弃（未消耗Gas）");
-        return Ok(());
-    }
-    if cfg.executor_contract_address.is_empty() {
-        return Err(anyhow!("缺少 EXECUTOR_CONTRACT_ADDRESS (LiquidationExecutor 地址)"));
-    }
-    let executor_addr = Address::from_str(&cfg.executor_contract_address)?;
-    let signer: PrivateKeySigner = cfg.executor_private_key.parse()?;
-    let from_addr = signer.address();
-    let Some((router_addr, swap_calldata)) =
-        kyber_build_calldata(http, &route, executor_addr, 30).await
-    else {
-        println!("    [跳过] 构建 KyberSwap calldata 失败");
-        return Ok(());
-    };
-    if router_addr != KYBER_ROUTER_V2 {
-        println!("    [跳过] 非预期路由合约 {router_addr:#x}");
-        return Ok(());
-    }
-    let (seized_assets, repaid_shares) = if cand.use_repaid_shares {
-        (U256::ZERO, cand.borrow_shares)
-    } else {
-        (cand.est_seized_col, U256::ZERO)
-    };
-    let make_plan = |min_profit: U256, bribe_wei: U256, unwrap: bool| MorphoLiqPlan {
-        params: cand.market_params.clone(),
-        borrower: cand.borrower,
-        seizedAssets: seized_assets,
-        repaidShares: repaid_shares,
-        swapRouter: router_addr,
-        swapCalldata: swap_calldata.clone(),
-        minProfit: min_profit,
-        bribeWei: bribe_wei,
-        deadline: U256::from(latest_block + 2),
-        unwrapWethForBribe: unwrap,
-    };
-
-    // 1) Zero-profit eth_call probe: measures exact on-chain profit / catches any revert before spending gas.
-    let prelim = make_plan(U256::ZERO, U256::ZERO, false);
-    let prelim_data = ILiquidationExecutor::liquidateMorphoCall { plan: prelim }.abi_encode();
-    let sim_bytes = match rpc
-        .eth_call_raw_at(Some(from_addr), executor_addr, &prelim_data, "latest", None)
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            println!("    [清算模拟] 不可行（仅 eth_call 模拟，未上链不消耗Gas）: {e:#}");
-            return Ok(());
-        }
-    };
-    let actual_profit = bytes_to_u256(&sim_bytes);
-    let profit_human = u256_to_f64(actual_profit, cand.loan_dec);
-    let profit_usd = profit_human * loan_price;
-    let est = rpc
-        .estimate_gas(Some(from_addr), executor_addr, &prelim_data)
-        .await
-        .unwrap_or(est_gas_units);
-    let gas_limit = (est * 125 / 100) + 50_000;
-    let max_fee = (base_fee * U256::from(2u64)).max(U256::from(1_000_000u64)) + U256::from(1_000_000u64);
-    let gas_cost_usd = u256_to_f64(U256::from(gas_limit) * max_fee, 18) * eth_usd;
-    println!(
-        "    [清算模拟] 链上实测利润={:.6} {} (~${:.2}) | gas≈{} (${:.3})",
-        profit_human, cand.loan_symbol, profit_usd, gas_limit, gas_cost_usd
-    );
-    if profit_usd <= gas_cost_usd {
-        println!("    [跳过] 实测利润不足以覆盖 Gas");
-        return Ok(());
-    }
-    let net_usd = profit_usd - gas_cost_usd;
-    if net_usd < min_net_usd {
-        println!(
-            "    [跳过] 实测净利 ${:.2} 低于阈值 ${:.2}",
-            net_usd, min_net_usd
-        );
-        return Ok(());
-    }
-    let threshold_usd = gas_cost_usd + min_net_usd;
-    let min_profit_token = usd_to_token_raw(threshold_usd, loan_price, cand.loan_dec);
-    if min_profit_token > actual_profit {
-        println!("    [跳过] minProfit 超过实测利润");
-        return Ok(());
-    }
-    let surplus_usd = (net_usd - min_net_usd).max(0.0);
-    let bribe_usd = surplus_usd * bribe_ratio.clamp(0.0, 0.95);
-    let is_weth = cand.loan_tok == WETH;
-    let (bribe_wei, unwrap_weth, min_profit_final) = if is_weth {
-        let max_bribe = actual_profit.saturating_sub(min_profit_token);
-        let desired = U256::min(f64_to_wei(bribe_usd / eth_usd.max(1.0)), max_bribe);
-        (desired, !desired.is_zero(), min_profit_token + desired)
-    } else {
-        let eth_bal = rpc.balance(executor_addr).await.unwrap_or(U256::ZERO);
-        let desired = U256::min(f64_to_wei(bribe_usd / eth_usd.max(1.0)), eth_bal);
-        (desired, false, min_profit_token)
-    };
-    if min_profit_final > actual_profit {
-        println!("    [跳过] minProfit + bribe 超过实测利润");
-        return Ok(());
     }
 
-    // 2) Final plan simulation
-    let final_plan = make_plan(min_profit_final, bribe_wei, unwrap_weth);
-    let tx_data = ILiquidationExecutor::liquidateMorphoCall {
-        plan: final_plan,
-    }
-    .abi_encode();
-    match rpc
-        .eth_call_raw_at(Some(from_addr), executor_addr, &tx_data, "latest", None)
-        .await
-    {
-        Ok(b) => {
-            println!(
-                "    [清算执行] 二次模拟通过: profit={} minProfit={} bribe={} -> 开始提交",
-                bytes_to_u256(&b),
-                min_profit_final,
-                bribe_wei
-            );
+    /// USD price from Aave's oracle, or `None` for a token it does not list. Anyone can open a
+    /// Morpho market with a worthless token, so an unlisted token's "profit" counts for nothing.
+    async fn price(&mut self, token: Address) -> Result<Option<f64>> {
+        if let Some(p) = self.prices.get(&token) {
+            return Ok(Some(*p).filter(|p| *p > 0.0));
         }
-        Err(e) => {
-            println!("    [清算执行] 二次模拟失败，放弃: {e:#}");
-            return Ok(());
-        }
+        let data = IAaveOracle::getAssetPriceCall { asset: token }.abi_encode();
+        let raw = self.rpc.multicall3(&[(AAVE_ORACLE, data)]).await?;
+        let p = raw[0]
+            .as_ref()
+            .and_then(|b| b.get(..32))
+            .map_or(0.0, |b| u256_to_f64(U256::from_be_slice(b), 8));
+        self.prices.insert(token, p);
+        Ok(Some(p).filter(|p| *p > 0.0))
     }
-    if cfg.liq_dry_run {
-        println!("    [DRY_RUN] LIQ_DRY_RUN=true，只模拟不发送。设置 LIQ_DRY_RUN=false 开启实盘。");
-        return Ok(());
-    }
-    submit_and_wait(
-        rpc,
-        cfg,
-        bundle_client,
-        &signer,
-        executor_addr,
-        tx_data,
-        gas_limit,
-        max_fee,
-        bribe_wei,
-        latest_block + 1,
-        cand.loan_tok,
-        &cand.loan_symbol,
-        cand.loan_dec,
-        cand.col_tok,
-        &cand.col_symbol,
-        cand.col_dec,
-        actual_profit,
-        eth_usd,
-    )
-    .await
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_aave(
-    http: &Client,
-    rpc: &RpcClient,
-    cfg: &Config,
-    bundle_client: &FlashbotsBundleClient,
-    cand: &AaveCandidate,
-    latest_block: u64,
-    base_fee: U256,
-    eth_usd: f64,
-    check_only_mode: bool,
-    bribe_ratio: f64,
-    min_net_usd: f64,
-    est_gas_units: u64,
-) -> Result<()> {
-    let pair = format!("{}/{}", cand.coll_symbol, cand.debt_symbol);
-    let Some(route) =
-        kyber_get_route(http, cand.collateral_asset, cand.debt_asset, cand.expected_collateral)
+    /// Watched entries due this block: risky or never seen ones, plus a rotating slice.
+    fn due(&self, entries: &[String], block: u64) -> Vec<String> {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                self.opts.once
+                    || self.health.get(*e).is_none_or(|hf| *hf < HOT_HF)
+                    || (*i as u64) % COLD_BLOCKS == block % COLD_BLOCKS
+            })
+            .map(|(_, e)| e.clone())
+            .collect()
+    }
+
+    async fn scan(&mut self, head: Head) -> Result<Vec<Position>> {
+        let morpho_due = self.due(&self.watch.morpho_positions, head.number);
+        let aave_due = self.due(&self.watch.aave_users, head.number);
+        let (morpho, accounts) = tokio::try_join!(
+            collect_morpho_positions(self.rpc, &morpho_due, HOT_HF, &mut self.tokens),
+            aave_accounts(self.rpc, &aave_due),
+        )?;
+
+        // Anything checked but not returned has no debt or cannot be priced: check it rarely.
+        for e in &morpho_due {
+            self.health.insert(e.clone(), f64::MAX);
+        }
+        for c in &morpho {
+            self.health.insert(c.key.clone(), c.hf);
+        }
+        for a in &accounts {
+            self.health.insert(a.user.clone(), a.hf);
+        }
+
+        let limit = if self.opts.check_near { 1.04 } else { 1.0 };
+        let mut risky: Vec<_> = accounts
+            .into_iter()
+            .filter(|a| a.hf < limit && a.debt_base >= U256::from(100_0000_0000u64))
+            .filter(|a| self.cooldown.get(&a.user).is_none_or(|b| *b <= head.number))
+            .collect();
+        risky.sort_by(|a, b| a.hf.total_cmp(&b.hf));
+        if self.opts.check_near {
+            risky.truncate(self.opts.max_quotes);
+        }
+        let aave = collect_aave_candidates(self.rpc, &risky).await?;
+
+        let mut out: Vec<Position> = morpho
+            .into_iter()
+            .filter(|c| c.hf < limit)
+            .map(|c| Position::Morpho(Box::new(c)))
+            .chain(aave.into_iter().map(|c| Position::Aave(Box::new(c))))
+            .filter(|p| self.cooldown.get(p.key()).is_none_or(|b| *b <= head.number))
+            .collect();
+        if self.opts.check_near {
+            out.sort_by(|a, b| a.hf().total_cmp(&b.hf()));
+            out.truncate(self.opts.max_quotes);
+        }
+        Ok(out)
+    }
+
+    fn nearest(&self) -> String {
+        let mut v: Vec<(&String, f64)> =
+            self.health.iter().map(|(k, v)| (k, *v)).filter(|(_, v)| *v >= 1.0 && *v < HOT_HF).collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let text: Vec<String> = v
+            .iter()
+            .take(3)
+            .map(|(k, hf)| match k.split_once(':') {
+                Some((_, user)) => format!("Morpho {} {hf:.4}", short_addr(user)),
+                None => format!("Aave {} {hf:.4}", short_addr(k)),
+            })
+            .collect();
+        format!("{}个 {}", v.len(), text.join(", "))
+    }
+
+    async fn on_block(&mut self, head: Head) -> Result<()> {
+        let started = Instant::now();
+        self.prices.clear();
+        self.cooldown.retain(|_, b| *b > head.number);
+        let positions = tokio::time::timeout(SCAN_TIMEOUT, self.scan(head))
             .await
-    else {
+            .map_err(|_| anyhow!("扫描超时"))??;
+        let eth_usd = self.price(WETH).await?.ok_or_else(|| anyhow!("查不到 ETH 价格，跳过这个区块"))?;
+
+        // Most valuable first.
+        let mut queue = Vec::new();
+        let mut skipped = 0;
+        for p in positions {
+            let (token, _, _) = p.loan();
+            let price = self.price(token).await?;
+            let gain = SIZES_BPS.iter().find_map(|s| p.size(*s)).map(|s| p.oracle_gain(&s));
+            match (price, gain) {
+                (Some(usd), Some(g)) if g * usd >= self.opts.min_net_usd || p.hf() >= 1.0 => {
+                    queue.push((g * usd, usd, p))
+                }
+                _ => {
+                    skipped += 1;
+                    self.cooldown.insert(p.key().to_string(), head.number + COOLDOWN_BLOCKS);
+                }
+            }
+        }
+        queue.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!(
-            "  [跳过] Aave {pair:<18} {} HF={:.4} | 无 KyberSwap 兑换路由",
-            short_addr(&cand.user),
-            cand.hf
+            "[{}] block={} baseFee={:.4}gwei ETH=${eth_usd:.0} | 监控 Morpho={} Aave={} | 可清算={} 太小或币种不可信={skipped} | 接近清算 {} | {}ms",
+            Local::now().format("%H:%M:%S"),
+            head.number,
+            u256_to_f64(head.base_fee, 9),
+            self.watch.morpho_positions.len(),
+            self.watch.aave_users.len(),
+            queue.iter().filter(|(_, _, p)| p.hf() < 1.0).count(),
+            self.nearest(),
+            started.elapsed().as_millis()
         );
-        return Ok(());
-    };
-    let quote_out = route
-        .get("amountOut")
-        .and_then(|v| v.as_str())
-        .and_then(|s| U256::from_str_radix(s, 10).ok())
-        .unwrap_or(U256::ZERO);
-    let out_human = u256_to_f64(quote_out, cand.debt_dec);
-    let cover_human = u256_to_f64(cand.debt_to_cover, cand.debt_dec);
-    let coll_human = u256_to_f64(cand.expected_collateral, cand.coll_dec);
-    let mut debt_price = token_price_usd(rpc, cand.debt_asset, eth_usd).await;
-    if debt_price <= 0.0 {
-        let out_usd = json_f64(&route, "amountOutUsd").unwrap_or(0.0);
-        if out_human > 0.0 && out_usd > 0.0 {
-            debt_price = out_usd / out_human;
-        }
-    }
-    if debt_price <= 0.0 {
-        debt_price = 1.0;
-    }
-    let quote_pnl_usd = (out_human - cover_human) * debt_price;
-    let tag = if cand.hf < 1.0 { "发现清算机会" } else { "接近清算报价" };
-    println!(
-        "  [{tag}] Aave {pair:<18} 借款人={} HF={:.4} | 偿还={:.4} {} 没收≈{:.4} {} 预计换得={:.4} {} | 报价毛利≈{:+.4} {} (~${:+.2})",
-        short_addr(&cand.user),
-        cand.hf,
-        cover_human,
-        cand.debt_symbol,
-        coll_human,
-        cand.coll_symbol,
-        out_human,
-        cand.debt_symbol,
-        out_human - cover_human,
-        cand.debt_symbol,
-        (out_human - cover_human) * debt_price
-    );
-    if check_only_mode || cand.hf >= 1.0 {
-        return Ok(());
-    }
-    if quote_pnl_usd <= 0.0 {
-        println!("    [跳过] 聚合器报价毛利为负，无法覆盖偿还，放弃（未消耗Gas）");
-        return Ok(());
-    }
-    if cfg.executor_contract_address.is_empty() {
-        return Err(anyhow!("缺少 EXECUTOR_CONTRACT_ADDRESS (LiquidationExecutor 地址)"));
-    }
-    let executor_addr = Address::from_str(&cfg.executor_contract_address)?;
-    let signer: PrivateKeySigner = cfg.executor_private_key.parse()?;
-    let from_addr = signer.address();
-    let Some((router_addr, swap_calldata)) =
-        kyber_build_calldata(http, &route, executor_addr, 50).await
-    else {
-        println!("    [跳过] 构建 KyberSwap calldata 失败");
-        return Ok(());
-    };
-    if router_addr != KYBER_ROUTER_V2 {
-        println!("    [跳过] 非预期路由合约 {router_addr:#x}");
-        return Ok(());
-    }
-    let make_plan = |min_profit: U256, bribe_wei: U256, unwrap: bool| AaveLiqPlan {
-        collateralAsset: cand.collateral_asset,
-        debtAsset: cand.debt_asset,
-        borrower: cand.borrower,
-        debtToCover: cand.debt_to_cover,
-        swapRouter: router_addr,
-        swapCalldata: swap_calldata.clone(),
-        minProfit: min_profit,
-        bribeWei: bribe_wei,
-        deadline: U256::from(latest_block + 2),
-        unwrapWethForBribe: unwrap,
-    };
-
-    let prelim = make_plan(U256::ZERO, U256::ZERO, false);
-    let prelim_data = ILiquidationExecutor::liquidateAaveCall { plan: prelim }.abi_encode();
-    let sim_bytes = match rpc
-        .eth_call_raw_at(Some(from_addr), executor_addr, &prelim_data, "latest", None)
-        .await
-    {
-        Ok(b) => b,
-        Err(e) => {
-            println!("    [清算模拟] 不可行（仅 eth_call 模拟，未上链不消耗Gas）: {e:#}");
-            return Ok(());
-        }
-    };
-    let actual_profit = bytes_to_u256(&sim_bytes);
-    let profit_human = u256_to_f64(actual_profit, cand.debt_dec);
-    let profit_usd = profit_human * debt_price;
-    let est = rpc
-        .estimate_gas(Some(from_addr), executor_addr, &prelim_data)
-        .await
-        .unwrap_or(est_gas_units);
-    let gas_limit = (est * 125 / 100) + 50_000;
-    let max_fee = (base_fee * U256::from(2u64)).max(U256::from(1_000_000u64)) + U256::from(1_000_000u64);
-    let gas_cost_usd = u256_to_f64(U256::from(gas_limit) * max_fee, 18) * eth_usd;
-    println!(
-        "    [清算模拟] 链上实测利润={:.6} {} (~${:.2}) | gas≈{} (${:.3})",
-        profit_human, cand.debt_symbol, profit_usd, gas_limit, gas_cost_usd
-    );
-    if profit_usd <= gas_cost_usd {
-        println!("    [跳过] 实测利润不足以覆盖 Gas");
-        return Ok(());
-    }
-    let net_usd = profit_usd - gas_cost_usd;
-    if net_usd < min_net_usd {
-        println!(
-            "    [跳过] 实测净利 ${:.2} 低于阈值 ${:.2}",
-            net_usd, min_net_usd
-        );
-        return Ok(());
-    }
-    let threshold_usd = gas_cost_usd + min_net_usd;
-    let min_profit_token = usd_to_token_raw(threshold_usd, debt_price, cand.debt_dec);
-    if min_profit_token > actual_profit {
-        println!("    [跳过] minProfit 超过实测利润");
-        return Ok(());
-    }
-    let surplus_usd = (net_usd - min_net_usd).max(0.0);
-    let bribe_usd = surplus_usd * bribe_ratio.clamp(0.0, 0.95);
-    let is_weth = cand.debt_asset == WETH;
-    let (bribe_wei, unwrap_weth, min_profit_final) = if is_weth {
-        let max_bribe = actual_profit.saturating_sub(min_profit_token);
-        let desired = U256::min(f64_to_wei(bribe_usd / eth_usd.max(1.0)), max_bribe);
-        (desired, !desired.is_zero(), min_profit_token + desired)
-    } else {
-        let eth_bal = rpc.balance(executor_addr).await.unwrap_or(U256::ZERO);
-        let desired = U256::min(f64_to_wei(bribe_usd / eth_usd.max(1.0)), eth_bal);
-        (desired, false, min_profit_token)
-    };
-    if min_profit_final > actual_profit {
-        println!("    [跳过] minProfit + bribe 超过实测利润");
-        return Ok(());
-    }
-    let final_plan = make_plan(min_profit_final, bribe_wei, unwrap_weth);
-    let tx_data = ILiquidationExecutor::liquidateAaveCall {
-        plan: final_plan,
-    }
-    .abi_encode();
-    match rpc
-        .eth_call_raw_at(Some(from_addr), executor_addr, &tx_data, "latest", None)
-        .await
-    {
-        Ok(b) => println!(
-            "    [清算执行] 二次模拟通过: profit={} minProfit={} bribe={} -> 开始提交",
-            bytes_to_u256(&b),
-            min_profit_final,
-            bribe_wei
-        ),
-        Err(e) => {
-            println!("    [清算执行] 二次模拟失败，放弃: {e:#}");
-            return Ok(());
-        }
-    }
-    if cfg.liq_dry_run {
-        println!("    [DRY_RUN] LIQ_DRY_RUN=true，只模拟不发送。设置 LIQ_DRY_RUN=false 开启实盘。");
-        return Ok(());
-    }
-    submit_and_wait(
-        rpc,
-        cfg,
-        bundle_client,
-        &signer,
-        executor_addr,
-        tx_data,
-        gas_limit,
-        max_fee,
-        bribe_wei,
-        latest_block + 1,
-        cand.debt_asset,
-        &cand.debt_symbol,
-        cand.debt_dec,
-        cand.collateral_asset,
-        &cand.coll_symbol,
-        cand.coll_dec,
-        actual_profit,
-        eth_usd,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_cycle(
-    http: &Client,
-    rpc: &RpcClient,
-    cfg: &Config,
-    bundle_client: &FlashbotsBundleClient,
-    lookback: u64,
-    check_near: bool,
-    max_quotes: usize,
-    bribe_ratio: f64,
-    min_net_usd: f64,
-    est_gas_units: u64,
-) -> Result<()> {
-    let wl_path = cfg.watchlist_path();
-    let tc_path = cfg.token_cache_path();
-    let mut watchlist = load_watchlist(&wl_path);
-    let mut token_cache = load_token_cache(&tc_path);
-
-    let (latest_block, base_fee) = rpc.latest_block_and_base_fee().await?;
-    let eth_usd = eth_price_usd(rpc).await.unwrap_or(0.0);
-    // publicnode 对落后 head 较远的 eth_getLogs 会要求 archive token；
-    // 增量优先扫描上次位置，落后过多时只回看最近 120 个区块，watchlist 已有历史仓位。
-    let gap = latest_block.saturating_sub(watchlist.last_scanned_block);
-    let from_block = if watchlist.last_scanned_block > 0
-        && latest_block > watchlist.last_scanned_block
-        && gap <= 120
-    {
-        watchlist.last_scanned_block + 1
-    } else {
-        latest_block.saturating_sub(lookback.min(120))
-    };
-
-    let log_rpc = RpcClient::new(cfg.log_rpc_url.clone())?;
-    let (aave_liqs, morpho_liqs) = discover_resilient(
-        &log_rpc,
-        from_block,
-        latest_block,
-        cfg.log_chunk_blocks,
-        &mut watchlist,
-    )
-    .await;
-
-    let morpho_cands =
-        collect_morpho_positions(rpc, &watchlist.morpho_positions, 1.04, &mut token_cache).await?;
-    let aave_threshold = if check_near { 1.05 } else { 1.0 };
-    let aave_max_users = if check_near { max_quotes.max(3) } else { 0 };
-    let aave_cands = collect_aave_candidates(
-        rpc,
-        &watchlist.aave_users,
-        aave_threshold,
-        100.0,
-        aave_max_users,
-        &mut token_cache,
-    )
-    .await?;
-
-    let aave_summary = scan_aave_positions(rpc, &watchlist.aave_users, 1.10, 100.0)
-        .await
-        .unwrap_or_default();
-    save_watchlist(&wl_path, &watchlist)?;
-    save_token_cache(&tc_path, &token_cache)?;
-
-    let morpho_live: Vec<&MorphoCandidate> = morpho_cands.iter().filter(|c| c.hf < 1.0).collect();
-    let morpho_near: Vec<&MorphoCandidate> = morpho_cands
-        .iter()
-        .filter(|c| c.hf < 1.04)
-        .take(max_quotes)
-        .collect();
-    let aave_live: Vec<&AaveCandidate> = aave_cands.iter().filter(|c| c.hf < 1.0).collect();
-    let aave_near: Vec<&AaveCandidate> = aave_cands
-        .iter()
-        .filter(|c| c.hf < 1.05)
-        .take(max_quotes)
-        .collect();
-
-    let ts = Local::now().format("%H:%M:%S");
-    let mode = if cfg.liq_dry_run { "DRY_RUN(仅模拟)" } else { "LIVE(实盘)" };
-    println!(
-        "[{ts}] [清算扫描] mode={mode} block={latest_block} baseFee={:.4}gwei | Morpho: 活跃={} 可清算={} 接近={} | Aave: 可清算={} 接近={} | 最近清算日志: Aave={} Morpho={} | ETH=${:.2}",
-        u256_to_f64(base_fee, 9),
-        morpho_cands.len(),
-        morpho_live.len(),
-        morpho_cands.iter().filter(|c| c.hf < 1.04).count(),
-        aave_summary.iter().filter(|p| p.hf < 1.0).count(),
-        aave_summary.iter().filter(|p| p.hf < 1.10).count(),
-        aave_liqs,
-        morpho_liqs,
-        eth_usd
-    );
-
-    // Print near-liquidation watch list (top few)
-    if !morpho_live.is_empty() {
-        for c in morpho_live.iter().take(5) {
-            println!(
-                "  [发现清算机会] Morpho {}/{} 借款人={} HF={:.4} 债务≈{:.4} {} 预估计入抵押={:.4} {}",
-                c.col_symbol,
-                c.loan_symbol,
-                short_addr(&c.borrower_str),
-                c.hf,
-                c.debt_human,
-                c.loan_symbol,
-                u256_to_f64(c.est_seized_col, c.col_dec),
-                c.col_symbol
-            );
-        }
-    } else if !morpho_near.is_empty() {
-        let s: Vec<String> = morpho_near
-            .iter()
-            .take(3)
-            .map(|c| {
-                format!(
-                    "{}/{} {} HF={:.4}",
-                    c.col_symbol,
-                    c.loan_symbol,
-                    short_addr(&c.borrower_str),
-                    c.hf
-                )
-            })
-            .collect();
-        println!("  [监控] Morpho 接近清算: {}", s.join(" | "));
-    }
-    if aave_live.is_empty() && !aave_summary.is_empty() {
-        let s: Vec<String> = aave_summary
-            .iter()
-            .take(3)
-            .map(|p| format!("{} HF={:.4} debt=${:.0}", short_addr(&p.user), p.hf, p.debt_usd))
-            .collect();
-        println!("  [监控] Aave 接近清算: {}", s.join(" | "));
-    }
-    if !aave_live.is_empty() {
-        for c in aave_live.iter().take(5) {
-            println!(
-                "  [发现清算机会] Aave {}/{} 借款人={} HF={:.4} 债务≈{:.2} USD 抵押≈{:.2} USD",
-                c.coll_symbol,
-                c.debt_symbol,
-                short_addr(&c.user),
-                c.hf,
-                c.debt_usd,
-                c.coll_usd
-            );
-        }
-    } else if !aave_near.is_empty() {
-        let s: Vec<String> = aave_near
-            .iter()
-            .take(3)
-            .map(|c| {
-                format!(
-                    "{}/{} {} HF={:.4}",
-                    c.coll_symbol,
-                    c.debt_symbol,
-                    short_addr(&c.user),
-                    c.hf
-                )
-            })
-            .collect();
-        println!("  [监控] Aave 接近清算: {}", s.join(" | "));
-    }
-
-    // Execute live opportunities first; otherwise (if --check-near) quote near ones
-    if !morpho_live.is_empty() {
-        for c in morpho_live {
-            evaluate_morpho(
-                http,
-                rpc,
-                cfg,
-                bundle_client,
-                c,
-                latest_block,
-                base_fee,
-                eth_usd,
-                false,
-                bribe_ratio,
-                min_net_usd,
-                est_gas_units,
-            )
-            .await?;
-        }
-    } else if check_near {
-        for c in morpho_near {
-            evaluate_morpho(
-                http,
-                rpc,
-                cfg,
-                bundle_client,
-                c,
-                latest_block,
-                base_fee,
-                eth_usd,
-                true,
-                bribe_ratio,
-                min_net_usd,
-                est_gas_units,
-            )
-            .await?;
-        }
-    }
-
-    if !aave_live.is_empty() {
-        for c in aave_live {
-            evaluate_aave(
-                http,
-                rpc,
-                cfg,
-                bundle_client,
-                c,
-                latest_block,
-                base_fee,
-                eth_usd,
-                false,
-                bribe_ratio,
-                min_net_usd,
-                est_gas_units,
-            )
-            .await?;
-        }
-    } else if check_near {
-        for c in aave_near {
-            evaluate_aave(
-                http,
-                rpc,
-                cfg,
-                bundle_client,
-                c,
-                latest_block,
-                base_fee,
-                eth_usd,
-                true,
-                bribe_ratio,
-                min_net_usd,
-                est_gas_units,
-            )
-            .await?;
-        }
-    }
-    println!();
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_loop(
-    rpc: &RpcClient,
-    cfg: &Config,
-    lookback: u64,
-    interval_secs: u64,
-    check_near: bool,
-    max_quotes: usize,
-    bribe_ratio: f64,
-    min_net_usd: f64,
-    est_gas_units: u64,
-    once: bool,
-) -> Result<()> {
-    let http = Client::builder()
-        .user_agent("mev-bot-rs-liq/0.2")
-        .timeout(Duration::from_secs(12))
-        .build()?;
-    let bundle_client = FlashbotsBundleClient::new(cfg)?;
-    let mode = if cfg.liq_dry_run { "DRY_RUN(仅模拟)" } else { "LIVE(实盘)" };
-    let signer_addr = cfg
-        .executor_private_key
-        .parse::<PrivateKeySigner>()
-        .map(|s| format!("{:#x}", s.address()))
-        .unwrap_or_else(|_| "?".to_string());
-    println!("======================================================================");
-    println!("清算套利程序启动 (Rust)");
-    println!("模式: {mode} | 签名钱包: {signer_addr} | 执行合约: {}", cfg.executor_contract_address);
-    println!(
-        "轮询间隔: {interval_secs}s | 回看区块: {lookback} | 日志RPC: {} (chunk={})",
-        cfg.log_rpc_url, cfg.log_chunk_blocks
-    );
-    println!("Flashbots Relays: {}", cfg.relay_urls.join(", "));
-    println!("======================================================================");
-    loop {
-        if let Err(err) = run_cycle(
-            &http,
-            rpc,
-            cfg,
-            &bundle_client,
-            lookback,
-            check_near,
-            max_quotes,
-            bribe_ratio,
-            min_net_usd,
-            est_gas_units,
-        )
-        .await
-        {
-            eprintln!("[warn] liquidation cycle error: {err:#}");
-        }
-        if once {
-            break;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
-            _ = tokio::signal::ctrl_c() => {
-                println!("\nStopped by user.");
+        for (gain, usd, p) in queue {
+            println!("[发现清算机会] {} | 理论奖励 ${gain:.2}", p.describe());
+            self.stats.found += 1;
+            let sent = self.stats.sent;
+            // One bad position must not stop the others.
+            match self.liquidate(&p, head, usd, eth_usd).await {
+                Ok(()) => {}
+                Err(e) => println!("  [错误] {e:#}"),
+            }
+            // A bundle that lost the race is worth offering again if the position is still there.
+            if self.stats.sent == sent {
+                self.cooldown.insert(p.key().to_string(), head.number + COOLDOWN_BLOCKS);
+            }
+            if self.stats.reverted >= self.opts.max_reverts {
                 break;
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Best size by quoted profit. Smaller sizes are only tried when selling everything loses.
+    async fn quote(&self, p: &Position) -> Option<(Size, Value, f64)> {
+        let (coll, coll_sym, coll_dec) = p.collateral();
+        let (loan, loan_sym, loan_dec) = p.loan();
+        for size in SIZES_BPS.iter().filter_map(|s| p.size(*s)) {
+            let Some(route) = kyber_get_route(&self.http, &self.kyber, coll, loan, size.received).await else {
+                println!("  [报价] {}% 没拿到报价（没有路线，或 KyberSwap 不可用）", size.share_bps / 100);
+                continue;
+            };
+            let out = route
+                .get("amountOut")
+                .and_then(Value::as_str)
+                .and_then(|s| U256::from_str_radix(s, 10).ok())
+                .unwrap_or_default();
+            let pnl = u256_to_f64(out, loan_dec) - u256_to_f64(size.repaid, loan_dec);
+            println!(
+                "  [报价] {}%：得到 {:.4} {coll_sym}，卖出 {:.4} {loan_sym}，偿还 {:.4} {loan_sym}，毛利 {pnl:+.4}",
+                size.share_bps / 100,
+                u256_to_f64(size.received, coll_dec),
+                u256_to_f64(out, loan_dec),
+                u256_to_f64(size.repaid, loan_dec)
+            );
+            if pnl > 0.0 {
+                return Some((size, route, pnl));
+            }
+        }
+        None
+    }
+
+    async fn liquidate(&mut self, p: &Position, seen: Head, loan_usd: f64, eth_usd: f64) -> Result<()> {
+        let Some((size, route, _)) = self.quote(p).await else {
+            println!("  [跳过] 没有能赚钱的卖出报价");
+            return Ok(());
+        };
+        if p.hf() >= 1.0 {
+            println!("  [仅报价] 还没到清算线");
+            return Ok(());
+        }
+        let (Some(executor), Some(from)) = (self.executor, self.from) else {
+            println!("  [跳过] 没有配置 EXECUTOR_CONTRACT_ADDRESS 或钱包，无法模拟");
+            return Ok(());
+        };
+        let (router, swap) = kyber_build_calldata(&self.http, &self.kyber, &route, executor, 50)
+            .await
+            .ok_or_else(|| anyhow!("KyberSwap 构建交易失败"))?;
+        if router != KYBER_ROUTER_V2 {
+            return Err(anyhow!("非预期的路由合约 {router:#x}"));
+        }
+
+        // Real profit with nothing withheld.
+        let head = self.latest(seen).await?;
+        let none = Money { min_profit: U256::ZERO, bribe: U256::ZERO, unwrap: false };
+        let probe = p.calldata(&size, router, &swap, &none, head.number + TARGET_BLOCKS);
+        let ret = match self.rpc.eth_call_raw_at(Some(from), executor, &probe, "latest", None).await {
+            Ok(b) => b,
+            Err(e) => {
+                println!("  [模拟] 不可行（没有上链，不花Gas）: {e:#}");
+                return Ok(());
+            }
+        };
+        let profit = ret.get(..32).map(U256::from_be_slice).unwrap_or_default();
+        let gas = self.rpc.estimate_gas(Some(from), executor, &probe).await.context("估算 Gas 失败")?;
+        // Room for the coinbase payment, which the probe leaves out.
+        let gas = gas + 40_000;
+        // The base fee can rise by 1/8 per block.
+        let mut gas_price = head.base_fee + U256::from(1u64);
+        for _ in 0..TARGET_BLOCKS {
+            gas_price = gas_price * U256::from(9u64) / U256::from(8u64) + U256::from(1u64);
+        }
+        let (loan, loan_sym, loan_dec) = p.loan();
+        let gas_usd = u256_to_f64(U256::from(gas) * gas_price, 18) * eth_usd;
+        println!(
+            "  [模拟] 实测毛利 {:.6} {loan_sym} (${:.2}) | gas≈{gas} (≤${gas_usd:.2})",
+            u256_to_f64(profit, loan_dec),
+            u256_to_f64(profit, loan_dec) * loan_usd
+        );
+        let Some(sp) = split(
+            profit, loan_dec, loan_usd, eth_usd, loan == WETH, gas, gas_price,
+            self.opts.min_net_usd, self.opts.bribe_ratio,
+        ) else {
+            println!("  [跳过] 扣掉 Gas 后不到 ${:.2}", self.opts.min_net_usd);
+            return Ok(());
+        };
+
+        let money = Money { min_profit: sp.min_profit, bribe: sp.bribe, unwrap: !sp.bribe.is_zero() };
+        let deadline = head.number + TARGET_BLOCKS;
+        let data = p.calldata(&size, router, &swap, &money, deadline);
+        let gas_limit = gas + gas / 5;
+        if let Err(e) = self
+            .rpc
+            .eth_call_raw_at(Some(from), executor, &data, "latest", Some(gas_limit))
+            .await
+        {
+            println!("  [模拟] 最终交易回滚，放弃（没有上链）: {e:#}");
+            return Ok(());
+        }
+        self.stats.verified += 1;
+        let tip_wei = sp.tip_per_gas * U256::from(gas);
+        println!(
+            "  [模拟] ✅ 通过 | 给 builder {:.6} ETH | 预计到手 ${:.2}",
+            u256_to_f64(sp.bribe + tip_wei, 18),
+            sp.net_usd
+        );
+        if !self.live {
+            println!("  [仅模拟] 不签名不发送");
+            return Ok(());
+        }
+        self.submit(p, executor, from, data, gas_limit, sp.tip_per_gas, head, deadline, loan_usd).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit(
+        &mut self,
+        p: &Position,
+        executor: Address,
+        from: Address,
+        data: Vec<u8>,
+        gas_limit: u64,
+        tip: U256,
+        head: Head,
+        deadline: u64,
+        loan_usd: f64,
+    ) -> Result<()> {
+        let signer: PrivateKeySigner = self.cfg.executor_private_key.parse()?;
+        let base = head.base_fee * U256::from(2u64) + U256::from(1u64);
+        let (nonce, balance) =
+            tokio::try_join!(self.rpc.tx_count_pending(from), self.rpc.balance(from))?;
+        // Offer what the wallet can afford rather than pass on the opportunity.
+        let affordable = balance / U256::from(gas_limit);
+        if affordable <= base {
+            println!(
+                "  [跳过] 钱包余额 {:.6} ETH 不够付 Gas（最多需要 {:.6} ETH），请充值",
+                u256_to_f64(balance, 18),
+                u256_to_f64(base * U256::from(gas_limit), 18)
+            );
+            return Ok(());
+        }
+        let tip = if tip > affordable - base {
+            let less = affordable - base;
+            println!(
+                "  [注意] 钱包 ETH 不多，给 builder 的小费只能出到原计划的 {:.1}%，更难抢到",
+                u256_to_f64(less, 0) / u256_to_f64(tip, 0) * 100.0
+            );
+            less
+        } else {
+            tip
+        };
+        let max_fee = base + tip;
+        let to_u128 = |v: U256| u128::try_from(v).map_err(|_| anyhow!("fee overflow"));
+        let raw = sign_eip1559_tx(
+            &self.cfg.executor_private_key,
+            self.cfg.chain_id,
+            nonce,
+            executor,
+            U256::ZERO,
+            gas_limit,
+            to_u128(max_fee)?,
+            to_u128(tip)?,
+            Bytes::from(data),
+        )?;
+        let hash = format!("{:#x}", keccak256(alloy_primitives::hex::decode(&raw)?));
+        let first = self.latest(head).await?.number + 1;
+        if first > deadline {
+            println!("  [跳过] 准备太久，目标区块已过");
+            return Ok(());
+        }
+        println!("  [清算执行] 提交私有 Bundle tx={hash} 目标区块={first}..{deadline} nonce={nonce}");
+        self.stats.sent += 1;
+        for target in first..=deadline {
+            let sent = self
+                .bundles
+                .send_bundle_to_relays(&self.cfg.relay_urls, std::slice::from_ref(&raw), target, None)
+                .await;
+            for (url, res) in sent {
+                match res {
+                    Ok(v) if v.get("error").is_some_and(|e| !e.is_null()) => {
+                        println!("    [Relay] ⚠️ {url} 拒绝: {}", v["error"])
+                    }
+                    Ok(_) => println!("    [Relay] {url} 已接收（区块 {target}）"),
+                    Err(e) => println!("    [Relay] {url} 失败: {e:#}"),
+                }
+            }
+        }
+
+        let Some(rc) = self.wait_until(&hash, deadline).await else {
+            self.stats.missed += 1;
+            println!("  [清算结果] ⏳ 没有被打包（未花费Gas），多半是别人更快或出价更高");
+            return Ok(());
+        };
+        let fee = parse_hex_u256(&rc["gasUsed"]).unwrap_or_default()
+            * parse_hex_u256(&rc["effectiveGasPrice"]).unwrap_or_default();
+        if parse_hex_u64(&rc["status"]) != Some(1) {
+            self.stats.reverted += 1;
+            println!("  [清算结果] ❌ 上链但回滚 tx={hash} 损失Gas={:.6} ETH", u256_to_f64(fee, 18));
+            return Ok(());
+        }
+        self.stats.mined += 1;
+        println!("  [清算结果] ✅ 成功 tx={hash} Gas和小费共 {:.6} ETH", u256_to_f64(fee, 18));
+        let (loan, sym, dec) = p.loan();
+        self.sweep(&signer, executor, loan, sym, dec, loan_usd).await
+    }
+
+    /// Receipt of `hash`, or `None` once its last target block has passed without it.
+    async fn wait_until(&self, hash: &str, deadline: u64) -> Option<Value> {
+        let started = Instant::now();
+        loop {
+            // Read the head first: a receipt missing *after* that block is final.
+            let passed = match self.rpc.block_number().await {
+                Ok(n) => n > deadline,
+                Err(_) => false,
+            };
+            if let Ok(Some(rc)) = self.rpc.transaction_receipt(hash).await {
+                return Some(rc);
+            }
+            if passed || started.elapsed() > Duration::from_secs(60) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+    }
+
+    /// Move the profit from the contract to the wallet, when it is worth the gas.
+    async fn sweep(
+        &self,
+        signer: &PrivateKeySigner,
+        executor: Address,
+        token: Address,
+        symbol: &str,
+        dec: u8,
+        usd: f64,
+    ) -> Result<()> {
+        let data = IERC20Meta::balanceOfCall { account: executor }.abi_encode();
+        let raw = self.rpc.eth_call_raw(None, token, &data).await?;
+        let bal = raw.get(..32).map(U256::from_be_slice).unwrap_or_default();
+        let amount = u256_to_f64(bal, dec);
+        if amount * usd < 1.0 {
+            println!("  [利润] 合约里有 {amount:.6} {symbol}，不到 $1，先不提取");
+            return Ok(());
+        }
+        let data =
+            ILiquidationExecutor::withdrawERC20Call { token, to: signer.address(), amount: bal }.abi_encode();
+        let h = send_owner_tx(self.rpc, self.cfg, signer, executor, data, 150_000).await?;
+        println!("  [利润] {amount:.6} {symbol} 提取到钱包 tx={h}");
+        if token == WETH {
+            let data = IWETH9::withdrawCall { wad: bal }.abi_encode();
+            let h = send_owner_tx(self.rpc, self.cfg, signer, WETH, data, 60_000).await?;
+            println!("  [利润] WETH 换成 ETH tx={h}");
+        }
+        Ok(())
+    }
+
+    /// New borrowers from event logs.
+    async fn discover(&mut self, head: u64) {
+        let last = self.watch.last_scanned_block;
+        let oldest = head.saturating_sub(self.opts.lookback);
+        if last > 0 && last + 1 < oldest {
+            println!("[监控] 停机期间有 {} 个区块的新借款没有记录到", oldest - last - 1);
+        }
+        let from = (last + 1).max(oldest);
+        let work = discover_resilient(&self.log_rpc, from, head, self.cfg.log_chunk_blocks, &mut self.watch);
+        if tokio::time::timeout(Duration::from_secs(20), work).await.is_err() {
+            eprintln!("[warn] 读取借款日志超时，下次继续");
+        }
+    }
+
+    /// Risky Morpho positions from Morpho's public API. Logs only show recent borrowers, while
+    /// most liquidations hit positions opened long ago.
+    async fn load_from_morpho_api(&mut self) {
+        self.last_api = Some(Instant::now());
+        let url = std::env::var("MORPHO_API_URL").unwrap_or_else(|_| MORPHO_API.into());
+        if url.trim().is_empty() {
+            return;
+        }
+        let known: HashSet<String> = self.watch.morpho_positions.iter().cloned().collect();
+        let mut added = 0;
+        for page in 0..5 {
+            let query = format!(
+                "{{ marketPositions(first: 1000, skip: {}, orderBy: HealthFactor, orderDirection: Asc, \
+                 where: {{ chainId_in: [{}], healthFactor_lte: 1.3 }}) \
+                 {{ items {{ market {{ marketId }} user {{ address }} }} }} }}",
+                page * 1000,
+                self.cfg.chain_id
+            );
+            let res: Result<Value> = async {
+                let r = self.http.post(&url).json(&json!({ "query": query })).send().await?;
+                let status = r.status();
+                let v: Value = r.json().await.with_context(|| format!("HTTP {status}"))?;
+                match v["data"]["marketPositions"]["items"].is_array() {
+                    true => Ok(v),
+                    false => Err(anyhow!("{}", v.to_string().chars().take(200).collect::<String>())),
+                }
+            }
+            .await;
+            let v = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[warn] Morpho API 不可用，只能靠日志发现借款人: {e:#}");
+                    break;
+                }
+            };
+            let items = v["data"]["marketPositions"]["items"].as_array().cloned().unwrap_or_default();
+            for it in &items {
+                let (Some(m), Some(u)) = (it["market"]["marketId"].as_str(), it["user"]["address"].as_str())
+                else {
+                    continue;
+                };
+                let key = format!("{}:{}", m.to_ascii_lowercase(), u.to_ascii_lowercase());
+                if !known.contains(&key) {
+                    push_recent(&mut self.watch.morpho_positions, key, WATCHLIST_CAP);
+                    added += 1;
+                }
+            }
+            if items.len() < 1000 {
+                break;
+            }
+        }
+        println!("[监控] Morpho API 新增 {added} 个高风险仓位，共 {} 个", self.watch.morpho_positions.len());
+    }
+
+    fn save(&self) {
+        let r = save_watchlist(&self.cfg.watchlist_path(), &self.watch)
+            .and_then(|_| save_token_cache(&self.cfg.token_cache_path(), &self.tokens));
+        if let Err(e) = r {
+            eprintln!("[warn] 保存监控名单失败: {e:#}");
+        }
+    }
+
+    async fn summary(&self) {
+        let s = &self.stats;
+        let wallet = match self.from {
+            Some(a) => self.rpc.balance(a).await.map_or("?".into(), |b| format!("{:.6}", u256_to_f64(b, 18))),
+            None => "-".into(),
+        };
+        println!(
+            "[统计] 区块={} 失败={} 发现={} 验证通过={} 已提交={} 成功={} 回滚={} 未打包={} | 钱包={wallet} ETH",
+            s.blocks, s.failed_blocks, s.found, s.verified, s.sent, s.mined, s.reverted, s.missed
+        );
+    }
+
+    async fn preflight(&self) -> Result<Vec<String>> {
+        let mut bad = Vec::new();
+        let chain = self.rpc.call("eth_chainId", json!([])).await?;
+        if parse_hex_u64(&chain) != Some(self.cfg.chain_id) {
+            bad.push(format!("RPC 的链 ID 是 {chain}，和 CHAIN_ID={} 不一致", self.cfg.chain_id));
+        }
+        bad.extend(wallet_problems(self.cfg, self.from));
+        let Some(executor) = self.executor else {
+            bad.push("没有配置 EXECUTOR_CONTRACT_ADDRESS（LiquidationExecutor 的地址）".into());
+            return Ok(bad);
+        };
+        let account = self.from.unwrap_or_default();
+        let calls = [
+            ILiquidationExecutor::ownerCall {}.abi_encode(),
+            ILiquidationExecutor::pausedCall {}.abi_encode(),
+            ILiquidationExecutor::wethCall {}.abi_encode(),
+            ILiquidationExecutor::morphoCall {}.abi_encode(),
+            ILiquidationExecutor::aavePoolCall {}.abi_encode(),
+            ILiquidationExecutor::executorsCall { account }.abi_encode(),
+            ILiquidationExecutor::approvedRoutersCall { router: KYBER_ROUTER_V2 }.abi_encode(),
+        ]
+        .map(|d| (executor, d));
+        let w: Vec<Option<U256>> = self
+            .rpc
+            .multicall3(&calls)
+            .await?
+            .iter()
+            .map(|b| b.as_ref().and_then(|b| b.get(..32)).map(U256::from_be_slice))
+            .collect();
+        let as_word = |a: Address| U256::from_be_slice(a.into_word().as_slice());
+        let [Some(owner), Some(paused), Some(weth), Some(morpho), Some(aave), Some(allowed), Some(router)] = w[..]
+        else {
+            bad.push(format!("{executor:#x} 不是 LiquidationExecutor 合约"));
+            return Ok(bad);
+        };
+        if !paused.is_zero() {
+            bad.push("执行合约处于暂停状态".into());
+        }
+        if weth != as_word(WETH) || morpho != as_word(MORPHO_BLUE) || aave != as_word(AAVE_V3_POOL) {
+            bad.push("执行合约里的 WETH / Morpho / Aave 地址不对".into());
+        }
+        if router.is_zero() {
+            bad.push("执行合约没有批准 KyberSwap 路由，请用 owner 调用 setRouterApproved".into());
+        }
+        if let Some(from) = self.from {
+            if owner != as_word(from) {
+                if allowed.is_zero() {
+                    bad.push(format!("钱包 {from:#x} 不在执行合约的白名单里"));
+                } else {
+                    println!("[注意] 钱包不是合约 owner，利润无法自动提取，会留在合约里");
+                }
+            }
+            let bal = self.rpc.balance(from).await?;
+            println!("钱包 {from:#x} 余额 {:.6} ETH | 执行合约 {executor:#x}", u256_to_f64(bal, 18));
+            if bal.is_zero() {
+                bad.push("钱包没有 ETH，付不了 Gas".into());
+            }
+        }
+        Ok(bad)
+    }
+
+    fn stop_if_reverting(&self) -> bool {
+        self.stats.reverted >= self.opts.max_reverts
+    }
+}
+
+pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
+    let parse = |s: &str| Address::from_str(s.trim()).ok();
+    let from = parse(&cfg.executor_address).or_else(|| {
+        cfg.executor_private_key.parse::<PrivateKeySigner>().ok().map(|s| s.address())
+    });
+    let live = !cfg.dry_run && !cfg.liq_dry_run;
+    let mut bot = Bot {
+        rpc,
+        log_rpc: RpcClient::new(cfg.log_rpc_url.clone())?,
+        cfg,
+        opts,
+        live,
+        http: Client::builder().user_agent("mev-bot-rs-liq/0.3").timeout(Duration::from_secs(8)).build()?,
+        kyber: std::env::var("KYBER_API_URL").unwrap_or_else(|_| KYBER_API.into()),
+        bundles: FlashbotsBundleClient::new(cfg)?,
+        executor: parse(&cfg.executor_contract_address),
+        from,
+        watch: load_watchlist(&cfg.watchlist_path()),
+        tokens: load_token_cache(&cfg.token_cache_path()),
+        health: HashMap::new(),
+        cooldown: HashMap::new(),
+        prices: HashMap::new(),
+        heads: None,
+        last_api: None,
+        stats: Stats::default(),
+    };
+    println!(
+        "清算套利启动 | 模式={} | 最低净利 ${:.2} | 给 builder 的比例 {:.0}%",
+        if live { "LIVE(实盘)" } else { "仅模拟" },
+        opts.min_net_usd,
+        opts.bribe_ratio.clamp(0.0, 0.95) * 100.0
+    );
+    if cfg.dry_run != cfg.liq_dry_run {
+        println!(
+            "[注意] DRY_RUN={} LIQ_DRY_RUN={}：两个都是 false 才会真正发交易",
+            cfg.dry_run, cfg.liq_dry_run
+        );
+    }
+    let problems = bot.preflight().await?;
+    for p in &problems {
+        println!("[配置问题] {p}");
+    }
+    let mut _lock = None;
+    if live {
+        if !problems.is_empty() {
+            println!("实盘模式下必须先解决以上问题，程序退出。");
+            std::process::exit(EXIT_NEEDS_ATTENTION);
+        }
+        match single_instance(cfg, bot.from) {
+            Ok(l) => _lock = Some(l),
+            Err(e) => {
+                println!("{e:#}，程序退出。");
+                std::process::exit(EXIT_NEEDS_ATTENTION);
+            }
+        }
+    }
+
+    let (number, base_fee) = rpc.latest_block_and_base_fee().await?;
+    bot.load_from_morpho_api().await;
+    bot.discover(number).await;
+    bot.save();
+    if opts.once {
+        let r = bot.on_block(Head { number, base_fee }).await;
+        bot.save();
+        return r;
+    }
+
+    let (tx, mut rx) = watch::channel(Head::default());
+    bot.heads = Some(rx.clone());
+    let follower = tokio::spawn(follow_heads(rpc.clone(), cfg.rpc_wss_url.clone(), tx));
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                changed.context("head follower stopped")?;
+                let head = *rx.borrow_and_update();
+                bot.stats.blocks += 1;
+                // Waiting for a bundle can take several blocks; a stop request must not have to.
+                let done = tokio::select! {
+                    r = bot.on_block(head) => r,
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("\n正在停止。如果刚提交过 Bundle，它仍可能在目标区块内成交。");
+                        bot.summary().await;
+                        bot.save();
+                        follower.abort();
+                        return Ok(());
+                    }
+                };
+                if let Err(e) = done {
+                    bot.stats.failed_blocks += 1;
+                    eprintln!("[warn] block={} {e:#}", head.number);
+                }
+                if bot.stop_if_reverting() {
+                    bot.summary().await;
+                    println!("[保护] 累计 {} 笔交易上链后回滚，已停止，请先查明原因。", bot.stats.reverted);
+                    std::process::exit(EXIT_NEEDS_ATTENTION);
+                }
+                // Housekeeping comes after the time-critical part.
+                if head.number >= bot.watch.last_scanned_block + DISCOVERY_BLOCKS {
+                    bot.discover(head.number).await;
+                    bot.save();
+                }
+                if bot.last_api.is_none_or(|t| t.elapsed() > API_REFRESH) {
+                    bot.load_from_morpho_api().await;
+                }
+                if bot.stats.blocks % SUMMARY_BLOCKS == 0 {
+                    bot.summary().await;
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!("\nStopped by user.");
+                bot.summary().await;
+                bot.save();
+                follower.abort();
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gwei(v: u64) -> U256 {
+        U256::from(v) * U256::from(1_000_000_000u64)
+    }
+
+    #[test]
+    fn split_charges_the_wallet_only_what_the_contract_guarantees() {
+        // 100 USDC profit, 1M gas at 1 gwei = 0.001 ETH = $2, keep $1, half of the $97 surplus.
+        let s = split(U256::from(100_000_000u64), 6, 1.0, 2000.0, false, 1_000_000, gwei(1), 1.0, 0.5).unwrap();
+        assert!(s.bribe.is_zero());
+        let tip_usd = u256_to_f64(s.tip_per_gas * U256::from(1_000_000u64), 18) * 2000.0;
+        assert!((tip_usd - 48.5).abs() < 0.01);
+        // The contract insists on gas + tip + minimum before anything is paid.
+        assert!((u256_to_f64(s.min_profit, 6) - 51.5).abs() < 0.01);
+        assert!((s.net_usd - 49.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn split_pays_from_weth_profit_and_rejects_unknown_prices() {
+        let tenth = U256::from(WAD / 10);
+        let s = split(tenth, 18, 2000.0, 2000.0, true, 1_000_000, gwei(1), 1.0, 0.9).unwrap();
+        assert!(s.tip_per_gas.is_zero() && s.bribe < s.min_profit && s.min_profit < tenth);
+        assert!(split(tenth, 18, 2000.0, 0.0, true, 1_000_000, gwei(1), 1.0, 0.5).is_none());
+        assert!(split(tenth, 18, 0.0, 2000.0, false, 1_000_000, gwei(1), 1.0, 0.5).is_none());
+        assert!(split(U256::from(1u64), 18, 2000.0, 2000.0, true, 1_000_000, gwei(1), 1.0, 0.5).is_none());
+    }
 }

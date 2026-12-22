@@ -44,6 +44,15 @@ pub fn morpho_to_assets_down(shares: U256, total_assets: U256, total_shares: U25
     num / den
 }
 
+/// Interest Morpho will add to `borrowed` once accrued: `wMulDown(borrowed, wTaylorCompounded(rate, elapsed))`.
+pub fn morpho_interest(borrowed: U256, rate_per_sec: U256, elapsed: U256) -> U256 {
+    let wad = U256::from(WAD);
+    let first = rate_per_sec * elapsed;
+    let second = first * first / (U256::from(2u64) * wad);
+    let third = second * first / (U256::from(3u64) * wad);
+    borrowed * (first + second + third) / wad
+}
+
 /// Convert a `U256` token amount to human `f64` using `decimals`.
 pub fn u256_to_f64(val: U256, decimals: u8) -> f64 {
     let s = val.to_string();

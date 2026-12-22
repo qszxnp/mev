@@ -195,7 +195,30 @@ cd /home/ubuntu/mev
   - 全程打印 `[清算扫描]`、`[发现清算机会]`、`[清算模拟]`、`[清算执行]`、`[套利结果]`。
 - `bundle.rs`：修正 Flashbots 鉴权签名（对 `0x` 前缀的 keccak hex 文本签名），Relay 列表更新为 Flashbots / Titan / Buildernet。
 
-### 10.3 同时运行 ABA 与清算程序
+### 10.3 运行
+
+```bash
+cd /home/ubuntu/mev
+./bot-rs/target/release/mev-bot liq-bot --once                # 只模拟，扫一个区块
+./bot-rs/target/release/mev-bot liq-bot --once --check-near   # 给接近清算的仓位报价，检查整条链路
+```
+
+`DRY_RUN` 和 `LIQ_DRY_RUN` 都是 `false` 才会真正发交易。长期运行：
+
+```bash
+sudo cp deploy/liq-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now liq-bot
+journalctl -u liq-bot -f
+# 切换实盘：把服务文件里两个 DRY_RUN 都改成 false，再 daemon-reload 和 restart
+```
+
+- 高风险 Morpho 仓位来自 Morpho 官方接口（`MORPHO_API_URL`，该 GraphQL 接口计划 2027-01-31 关闭），新借款人来自链上日志。
+- Aave 没有类似接口，只能从日志发现程序运行期间借过款的人；`--lookback` 可以多读历史，但需要归档节点（`LOG_RPC_URL`）。
+- 只处理 Aave 预言机有报价的借款币，避免垃圾币市场的假利润。
+- 利润是 WETH 时由合约直接付给 builder；其他币种用钱包的 ETH 付小费，成交后利润提回钱包。
+
+### 10.4 同时运行 ABA 与清算程序
 
 ```bash
 cd /home/ubuntu/mev

@@ -1,0 +1,22 @@
+# 安装方法见 README 第 10 节
+[Unit]
+Description=liq-bot (Morpho Blue + Aave V3 liquidations)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/mev
+# true = 只模拟；false = 用真实钱包发交易。两个都是 false 才会发送，优先于 .env
+Environment=DRY_RUN=true
+Environment=LIQ_DRY_RUN=true
+ExecStart=/home/ubuntu/mev/bot-rs/target/release/mev-bot liq-bot
+KillSignal=SIGINT
+Restart=always
+RestartSec=15
+# 78 = 配置有问题或回滚次数过多，重启解决不了，等人处理
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

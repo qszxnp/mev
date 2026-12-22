@@ -20,6 +20,7 @@ use crate::abi::{
 };
 use crate::bundle::{sign_eip1559_tx, FlashbotsBundleClient};
 use crate::config::Config;
+use crate::live::{follow_heads, single_instance, wallet_problems, Head, EXIT_NEEDS_ATTENTION};
 use crate::math::{u256_to_f64, univ2_get_amount_out};
 use crate::rpc::{parse_hex_u256, parse_hex_u64, RpcClient};
 use alloy_primitives::{address, aliases::U24, keccak256, Address, Bytes, U160, U256};
@@ -27,14 +28,12 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 pub const MAX_HOPS: usize = 4;
 const V3_FEES: [u32; 4] = [100, 500, 3000, 10_000];
@@ -48,9 +47,6 @@ const TICK_REFRESH_BLOCKS: u64 = 40;
 /// A scan that takes longer than this has missed its block anyway; give up on it.
 const BLOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const SUMMARY_BLOCKS: u64 = 300;
-/// Exit status for problems a restart cannot fix (bad config, repeated reverts). The systemd
-/// unit is told not to restart on it.
-const EXIT_NEEDS_ATTENTION: i32 = 78;
 /// Rough gas used only for ranking; the real figure comes from eth_estimateGas.
 const GAS_BASE: u64 = 180_000;
 const GAS_V2: u64 = 75_000;
@@ -798,73 +794,6 @@ fn eth(v: U256) -> f64 {
     u256_to_f64(v, 18)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Head {
-    number: u64,
-    base_fee: U256,
-}
-
-/// Publishes the newest head only, so a slow scan never works through a backlog of old blocks.
-/// Falls back to HTTP polling while the websocket is down.
-async fn follow_heads(rpc: RpcClient, wss_url: String, tx: watch::Sender<Head>) {
-    let publish = |h: Head| {
-        tx.send_if_modified(|cur| {
-            let newer = h.number > cur.number;
-            if newer {
-                *cur = h;
-            }
-            newer
-        });
-    };
-    loop {
-        if !wss_url.trim().is_empty() {
-            if let Err(e) = follow_wss(&wss_url, &publish).await {
-                eprintln!("[warn] WSS 断开，暂时改用 HTTP 轮询: {e:#}");
-            }
-        }
-        for _ in 0..10 {
-            if let Ok((number, base_fee)) = rpc.latest_block_and_base_fee().await {
-                publish(Head { number, base_fee });
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        if tx.is_closed() {
-            return;
-        }
-    }
-}
-
-async fn follow_wss(url: &str, publish: &impl Fn(Head)) -> Result<()> {
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(url))
-        .await
-        .context("connect timeout")??;
-    let (mut write, mut read) = ws.split();
-    let sub = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"]});
-    write.send(Message::Text(sub.to_string().into())).await?;
-    println!("[wss] 已订阅 newHeads");
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(40), read.next())
-            .await
-            .context("no new head for 40s")?
-            .ok_or_else(|| anyhow!("stream ended"))??;
-        match msg {
-            Message::Text(t) => {
-                let v: Value = serde_json::from_str(&t).unwrap_or_default();
-                let head = &v["params"]["result"];
-                // Without a base fee the gas cost would look like zero, so such a head is ignored.
-                if let (Some(number), Some(base_fee)) =
-                    (parse_hex_u64(&head["number"]), parse_hex_u256(&head["baseFeePerGas"]))
-                {
-                    publish(Head { number, base_fee });
-                }
-            }
-            Message::Ping(p) => write.send(Message::Pong(p)).await?,
-            Message::Close(_) => return Err(anyhow!("closed by server")),
-            _ => {}
-        }
-    }
-}
-
 struct Bot<'a> {
     rpc: &'a RpcClient,
     cfg: &'a Config,
@@ -967,37 +896,7 @@ impl Bot<'_> {
         if parse_hex_u64(&chain) != Some(self.cfg.chain_id) {
             bad.push(format!("RPC 的链 ID 是 {chain}，和 CHAIN_ID={} 不一致", self.cfg.chain_id));
         }
-        let signer = self.cfg.executor_private_key.parse::<PrivateKeySigner>().ok();
-        match &signer {
-            None if self.cfg.executor_private_key.is_empty() => {
-                bad.push(".env 里的 wallet_private_key 是空的".into())
-            }
-            None => bad.push("wallet_private_key 格式不对（应为 64 位十六进制）".into()),
-            Some(s) => {
-                if self.from.is_some_and(|f| f != s.address()) {
-                    bad.push(format!(
-                        "EXECUTOR_ADDRESS / --from 与私钥对应的钱包 {:#x} 不一致",
-                        s.address()
-                    ));
-                }
-                if let Ok(w) = std::env::var("wallet_address") {
-                    match Address::from_str(w.trim()) {
-                        Ok(a) if a == s.address() => {}
-                        Ok(_) => bad.push(format!(
-                            "wallet_address 与私钥对应的钱包 {:#x} 不一致",
-                            s.address()
-                        )),
-                        Err(_) => bad.push(format!(
-                            "wallet_address 不是完整地址（应为 0x 加 40 位），私钥对应的是 {:#x}",
-                            s.address()
-                        )),
-                    }
-                }
-            }
-        }
-        if self.cfg.flashbots_auth_key.parse::<PrivateKeySigner>().is_err() {
-            bad.push("FLASHBOTS_AUTH_KEY 为空或格式不对，无法提交 Bundle".into());
-        }
+        bad.extend(wallet_problems(self.cfg, self.from));
         let Some(executor) = self.executor else {
             bad.push("没有配置 ARB_EXECUTOR_CONTRACT_ADDRESS".into());
             return Ok(bad);
@@ -1264,15 +1163,6 @@ impl Bot<'_> {
     }
 }
 
-/// Two live copies would fight over one wallet's nonce. The lock is released when the process ends.
-fn single_instance(cfg: &Config) -> Result<std::fs::File> {
-    let dir = cfg.base_dir.join("logs");
-    std::fs::create_dir_all(&dir)?;
-    let f = std::fs::File::create(dir.join("cycle_bot.lock"))?;
-    f.try_lock().map_err(|_| anyhow!("已经有一个 cycle-bot 在实盘运行"))?;
-    Ok(f)
-}
-
 pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
     let parse = |s: &str| Address::from_str(s.trim()).ok();
     let from = opts.sim_from.or_else(|| parse(&cfg.executor_address)).or_else(|| {
@@ -1315,7 +1205,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
             println!("实盘模式下必须先解决以上问题，程序退出。");
             std::process::exit(EXIT_NEEDS_ATTENTION);
         }
-        match single_instance(cfg) {
+        match single_instance(cfg, bot.from) {
             Ok(l) => _lock = Some(l),
             Err(e) => {
                 println!("{e:#}，程序退出。");

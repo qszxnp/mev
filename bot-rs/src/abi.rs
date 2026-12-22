@@ -85,6 +85,13 @@ sol! {
     }
 
     interface ILiquidationExecutor {
+        function owner() external view returns (address);
+        function paused() external view returns (bool);
+        function weth() external view returns (address);
+        function morpho() external view returns (address);
+        function aavePool() external view returns (address);
+        function executors(address account) external view returns (bool);
+        function approvedRouters(address router) external view returns (bool);
         function liquidateMorpho(MorphoLiqPlan calldata plan) external returns (uint256 profit);
         function liquidateAave(AaveLiqPlan calldata plan) external returns (uint256 profit);
         function withdrawERC20(address token, address to, uint256 amount) external;
@@ -108,6 +115,7 @@ sol! {
 
     interface IMulticall3 {
         function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
+        function getCurrentBlockTimestamp() external view returns (uint256 timestamp);
     }
 
     struct AaveTokenData {
@@ -213,6 +221,7 @@ sol! {
 
     interface IAaveV3Pool {
         function getConfiguration(address asset) external view returns (uint256);
+        function getEModeCategoryCollateralBitmap(uint8 id) external view returns (uint128);
         function getUserEMode(address user) external view returns (uint256);
         function getEModeCategoryData(uint8 id) external view returns (EModeCategory memory);
         function getUserAccountData(address user) external view returns (
@@ -246,6 +255,20 @@ sol! {
             uint128 borrowShares,
             uint128 collateral
         );
+    }
+
+    #[derive(Debug)]
+    struct MorphoMarket {
+        uint128 totalSupplyAssets;
+        uint128 totalSupplyShares;
+        uint128 totalBorrowAssets;
+        uint128 totalBorrowShares;
+        uint128 lastUpdate;
+        uint128 fee;
+    }
+
+    interface IIrm {
+        function borrowRateView(MarketParams memory marketParams, MorphoMarket memory market) external view returns (uint256);
     }
 
     interface IOracle {
