@@ -222,4 +222,18 @@ cd /home/ubuntu/mev/bot-rs && cargo build --release && cd ..
 - 验证通过的机会记录在 `logs/cycle_opps.jsonl`，DRY_RUN 时也会记录，可用来评估策略。
 - 常用参数：`--max-hops`、`--min-profit-eth`、`--bribe-ratio`、`--top-k`、`--tokens-file`。
 - 不要与 `probe_hunter.py` 或 `liq-bot` 用同一个钱包同时实盘，nonce 会冲突。
+- 启动时会检查私钥、钱包地址、余额、合约白名单等；实盘模式下有问题直接退出。
+- 累计 3 笔交易上链后回滚会自动停止（`--max-reverts`）。每 300 个区块打印一行 `[统计]`。
+- 利润以 WETH 留在执行合约里，不会自动转回钱包；Gas 从钱包扣。
+
+长期运行用 systemd（崩溃或重启服务器后自动拉起）：
+
+```bash
+sudo cp deploy/cycle-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cycle-bot
+journalctl -u cycle-bot -f
+# 切换实盘：把服务文件里的 DRY_RUN=true 改成 false，再 daemon-reload 和 restart
+```
+
 - 尚未支持：Uniswap V4、Curve、Bancor、1inch 限价单、同一跳拆单。

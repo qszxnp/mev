@@ -5,7 +5,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,10 +49,11 @@ pub struct RpcLog {
 }
 
 const MIN_MULTICALL: usize = 10;
+const MULTICALL_RETRY: Duration = Duration::from_secs(600);
 
 fn size_independent(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
-    ["header not found", "unknown block", "block not found", "could not find block", "http 401", "http 403"]
+    ["header not found", "unknown block", "block not found", "could not find block", "http 401", "http 403", "request failed"]
         .iter()
         .any(|p| msg.contains(p))
         || is_rate_limit(&Value::String(msg))
@@ -70,8 +70,9 @@ pub struct RpcClient {
     url: String,
     rate: Arc<Mutex<RateState>>,
     max_rps: u32,
-    /// Largest multicall this node has been willing to answer; lowered when one is refused.
-    max_multicall: Arc<AtomicUsize>,
+    /// Largest multicall this node has been willing to answer; lowered when one is refused and
+    /// lifted again after `MULTICALL_RETRY`, so a passing fault does not slow the bot for good.
+    max_multicall: Arc<Mutex<(usize, Instant)>>,
 }
 
 impl RpcClient {
@@ -94,7 +95,7 @@ impl RpcClient {
                 count: 0,
             })),
             max_rps,
-            max_multicall: Arc::new(AtomicUsize::new(usize::MAX)),
+            max_multicall: Arc::new(Mutex::new((usize::MAX, Instant::now()))),
         })
     }
 
@@ -281,7 +282,7 @@ impl RpcClient {
     ) -> Result<Vec<Option<Vec<u8>>>> {
         let mut out = Vec::with_capacity(calls.len());
         while out.len() < calls.len() {
-            let size = chunk_size.min(self.max_multicall.load(Ordering::Relaxed)).max(1);
+            let size = chunk_size.min(self.multicall_limit()).max(1);
             let end = (out.len() + size).min(calls.len());
             let chunk = &calls[out.len()..end];
             match self.multicall3_once(chunk, block_tag).await {
@@ -290,13 +291,21 @@ impl RpcClient {
                 // A missing block or a rate limit would fail at any size.
                 Err(e) if chunk.len() > MIN_MULTICALL && !size_independent(&e) => {
                     let smaller = (chunk.len() / 2).max(MIN_MULTICALL);
-                    self.max_multicall.fetch_min(smaller, Ordering::Relaxed);
+                    *self.max_multicall.lock().unwrap() = (smaller, Instant::now());
                     eprintln!("[warn] Multicall({}) 失败，改用每批 {smaller}: {e:#}", chunk.len());
                 }
                 Err(e) => return Err(e),
             }
         }
         Ok(out)
+    }
+
+    fn multicall_limit(&self) -> usize {
+        let mut limit = self.max_multicall.lock().unwrap();
+        if limit.1.elapsed() > MULTICALL_RETRY {
+            limit.0 = usize::MAX;
+        }
+        limit.0
     }
 
     async fn multicall3_once(

@@ -45,6 +45,12 @@ const REFINE_LIMIT: usize = 4_000;
 /// Tick liquidity changes only when someone adds or removes a position, so each pool is
 /// re-read once per this many blocks, or as soon as its price leaves the loaded range.
 const TICK_REFRESH_BLOCKS: u64 = 40;
+/// A scan that takes longer than this has missed its block anyway; give up on it.
+const BLOCK_TIMEOUT: Duration = Duration::from_secs(20);
+const SUMMARY_BLOCKS: u64 = 300;
+/// Exit status for problems a restart cannot fix (bad config, repeated reverts). The systemd
+/// unit is told not to restart on it.
+const EXIT_NEEDS_ATTENTION: i32 = 78;
 /// Rough gas used only for ranking; the real figure comes from eth_estimateGas.
 const GAS_BASE: u64 = 180_000;
 const GAS_V2: u64 = 75_000;
@@ -83,6 +89,7 @@ pub struct Options {
     pub top_k: usize,
     pub sim_from: Option<Address>,
     pub tokens_file: Option<String>,
+    pub max_reverts: u32,
     pub once: bool,
 }
 
@@ -872,6 +879,20 @@ struct Bot<'a> {
     rejected: HashMap<Vec<Leg>, Vec<State>>,
     pending: Vec<(String, u64)>,
     ticks: Vec<Ticks>,
+    /// Newest head, to notice that the block being worked on is already out of date.
+    heads: Option<watch::Receiver<Head>>,
+    stats: Stats,
+}
+
+#[derive(Default)]
+struct Stats {
+    blocks: u64,
+    failed_blocks: u64,
+    verified: u64,
+    sent: u64,
+    mined: u64,
+    reverted: u32,
+    missed: u64,
 }
 
 impl Bot<'_> {
@@ -879,10 +900,14 @@ impl Bot<'_> {
         legs.iter().filter_map(|l| states[l.pool]).collect()
     }
 
+    fn outdated(&self, head: Head) -> bool {
+        self.heads.as_ref().is_some_and(|rx| rx.borrow().number > head.number)
+    }
+
     async fn report_pending(&mut self, head: u64) {
-        for (hash, target) in std::mem::take(&mut self.pending) {
+        // Entries leave `pending` only once settled, so a cancelled scan cannot lose one.
+        for (hash, target) in self.pending.clone() {
             if head < target {
-                self.pending.push((hash, target));
                 continue;
             }
             match self.rpc.transaction_receipt(&hash).await {
@@ -890,18 +915,128 @@ impl Bot<'_> {
                     let ok = parse_hex_u64(&rc["status"]) == Some(1);
                     let gas = parse_hex_u256(&rc["gasUsed"]).unwrap_or_default()
                         * parse_hex_u256(&rc["effectiveGasPrice"]).unwrap_or_default();
+                    if ok {
+                        self.stats.mined += 1;
+                    } else {
+                        self.stats.reverted += 1;
+                    }
                     println!(
                         "[套利结果] {} tx={hash} Gas费={:.6} ETH",
                         if ok { "✅ 成功" } else { "❌ 上链但回滚" },
                         eth(gas)
                     );
                 }
-                Ok(None) if head <= target + 1 => self.pending.push((hash, target)),
-                Ok(None) => println!("[套利结果] ⏳ 目标区块 {target} 未打包（未花费Gas） tx={hash}"),
-                Err(_) if head <= target + 20 => self.pending.push((hash, target)),
+                Ok(None) | Err(_) if head <= target + 1 => continue,
+                Ok(None) => {
+                    self.stats.missed += 1;
+                    println!("[套利结果] ⏳ 目标区块 {target} 未打包（未花费Gas） tx={hash}");
+                }
+                Err(_) if head <= target + 20 => continue,
                 Err(e) => println!("[套利结果] 查询失败，请手动核对 tx={hash}: {e:#}"),
             }
+            self.pending.retain(|(h, _)| *h != hash);
         }
+    }
+
+    async fn summary(&self) {
+        let s = &self.stats;
+        let wallet = match self.from {
+            Some(a) => self.rpc.balance(a).await.map_or("?".into(), |b| format!("{:.6}", eth(b))),
+            None => "-".into(),
+        };
+        let held = match self.executor {
+            Some(a) => self.weth_balance(a).await.map_or("?".into(), |b| format!("{:.6}", eth(b))),
+            None => "-".into(),
+        };
+        println!(
+            "[统计] 区块={} 失败={} 验证通过={} 已提交={} 成交={} 回滚={} 未打包={} | 钱包={wallet} ETH 合约内利润={held} WETH",
+            s.blocks, s.failed_blocks, s.verified, s.sent, s.mined, s.reverted, s.missed
+        );
+    }
+
+    async fn weth_balance(&self, account: Address) -> Result<U256> {
+        let data = IERC20Meta::balanceOfCall { account }.abi_encode();
+        let b = self.rpc.eth_call_raw(None, WETH, &data).await?;
+        b.get(..32).map(U256::from_be_slice).ok_or_else(|| anyhow!("empty balance"))
+    }
+
+    /// Everything that would make live trading fail silently, checked once at startup.
+    async fn preflight(&self) -> Result<Vec<String>> {
+        let mut bad = Vec::new();
+        let chain = self.rpc.call("eth_chainId", json!([])).await?;
+        if parse_hex_u64(&chain) != Some(self.cfg.chain_id) {
+            bad.push(format!("RPC 的链 ID 是 {chain}，和 CHAIN_ID={} 不一致", self.cfg.chain_id));
+        }
+        let signer = self.cfg.executor_private_key.parse::<PrivateKeySigner>().ok();
+        match &signer {
+            None if self.cfg.executor_private_key.is_empty() => {
+                bad.push(".env 里的 wallet_private_key 是空的".into())
+            }
+            None => bad.push("wallet_private_key 格式不对（应为 64 位十六进制）".into()),
+            Some(s) => {
+                if self.from.is_some_and(|f| f != s.address()) {
+                    bad.push(format!(
+                        "EXECUTOR_ADDRESS / --from 与私钥对应的钱包 {:#x} 不一致",
+                        s.address()
+                    ));
+                }
+                if let Ok(w) = std::env::var("wallet_address") {
+                    match Address::from_str(w.trim()) {
+                        Ok(a) if a == s.address() => {}
+                        Ok(_) => bad.push(format!(
+                            "wallet_address 与私钥对应的钱包 {:#x} 不一致",
+                            s.address()
+                        )),
+                        Err(_) => bad.push(format!(
+                            "wallet_address 不是完整地址（应为 0x 加 40 位），私钥对应的是 {:#x}",
+                            s.address()
+                        )),
+                    }
+                }
+            }
+        }
+        if self.cfg.flashbots_auth_key.parse::<PrivateKeySigner>().is_err() {
+            bad.push("FLASHBOTS_AUTH_KEY 为空或格式不对，无法提交 Bundle".into());
+        }
+        let Some(executor) = self.executor else {
+            bad.push("没有配置 ARB_EXECUTOR_CONTRACT_ADDRESS".into());
+            return Ok(bad);
+        };
+        let account = self.from.unwrap_or(Address::ZERO);
+        let calls = [
+            IAtomicArbExecutor::ownerCall {}.abi_encode(),
+            IAtomicArbExecutor::pausedCall {}.abi_encode(),
+            IAtomicArbExecutor::wethCall {}.abi_encode(),
+            IAtomicArbExecutor::executorsCall { account }.abi_encode(),
+        ]
+        .map(|d| (executor, d));
+        let res = self.rpc.multicall3(&calls).await?;
+        let word = |i: usize| -> Option<U256> {
+            res[i].as_ref().and_then(|b| b.get(..32)).map(U256::from_be_slice)
+        };
+        let as_word = |a: Address| U256::from_be_slice(a.into_word().as_slice());
+        match (word(0), word(1), word(2), word(3)) {
+            (Some(owner), Some(paused), Some(weth), Some(allowed)) => {
+                if !paused.is_zero() {
+                    bad.push("执行合约处于暂停状态".into());
+                }
+                if weth != as_word(WETH) {
+                    bad.push("执行合约的 WETH 地址不对".into());
+                }
+                if self.from.is_some() && allowed.is_zero() && owner != as_word(account) {
+                    bad.push(format!("钱包 {account:#x} 不在执行合约的白名单里"));
+                }
+            }
+            _ => bad.push(format!("{executor:#x} 不是 AtomicArbExecutor 合约")),
+        }
+        if let Some(from) = self.from {
+            let bal = self.rpc.balance(from).await?;
+            println!("钱包 {from:#x} 余额 {:.6} ETH | 执行合约 {executor:#x}", eth(bal));
+            if bal.is_zero() {
+                bad.push("钱包没有 ETH，付不了 Gas".into());
+            }
+        }
+        Ok(bad)
     }
 
     async fn on_block(&mut self, head: Head) -> Result<()> {
@@ -978,12 +1113,19 @@ impl Bot<'_> {
             println!("  [链上报价] 净利={n:+.6} ETH {}", self.graph.describe(&q.legs));
         }
         for (net, q) in good.into_iter().filter(|(n, _)| *n > keep).take(3) {
+            if self.outdated(head) {
+                println!("[跳过] 已经有新区块，放弃 block={} 的机会", head.number);
+                break;
+            }
             if self.try_execute(head, gas_price, net, &q).await? {
                 break; // one nonce, one bundle per block
             }
             // Reverted or not worth its gas: the same pools would give the same answer again.
-            let fp = self.fingerprint(&q.legs, &states);
-            self.rejected.insert(q.legs, fp);
+            // Not when a newer block arrived meanwhile, which also makes a simulation fail.
+            if !self.outdated(head) {
+                let fp = self.fingerprint(&q.legs, &states);
+                self.rejected.insert(q.legs, fp);
+            }
         }
         Ok(())
     }
@@ -1043,6 +1185,7 @@ impl Bot<'_> {
             eth(bribe),
             eth(profit.saturating_sub(gas_cost + bribe))
         );
+        self.stats.verified += 1;
         self.record(target, q, profit, gas_cost, bribe);
         if self.cfg.dry_run {
             println!("  [DRY_RUN=true] 只模拟，不签名不发送");
@@ -1057,24 +1200,43 @@ impl Bot<'_> {
         let max_fee: u128 = (head.base_fee * U256::from(2u64) + U256::from(1u64))
             .try_into()
             .map_err(|_| anyhow!("max fee overflow"))?;
-        let nonce = self.rpc.tx_count_pending(from).await?;
+        let (nonce, balance) =
+            tokio::try_join!(self.rpc.tx_count_pending(from), self.rpc.balance(from))?;
+        let need = U256::from(gas_limit) * U256::from(max_fee);
+        if balance < need {
+            println!(
+                "  [跳过] 钱包余额 {:.6} ETH 不够付 Gas 上限 {:.6} ETH，请充值",
+                eth(balance),
+                eth(need)
+            );
+            return Ok(true);
+        }
+        if self.outdated(head) {
+            println!("  [跳过] 已经有新区块，不再提交");
+            return Ok(true);
+        }
         // Priority fee is zero: the builder is paid through the coinbase transfer.
         let raw = sign_eip1559_tx(
             key, self.cfg.chain_id, nonce, executor, U256::ZERO, gas_limit, max_fee, 0, data.into(),
         )?;
         let hash = format!("{:#x}", keccak256(alloy_primitives::hex::decode(&raw)?));
         println!("  [套利执行] 提交私有 Bundle tx={hash} 目标区块={target} nonce={nonce}");
+        // Tracked before sending, so the result is reported even if this scan is cut short.
+        self.pending.push((hash, target));
+        self.stats.sent += 1;
         for (url, res) in self
             .bundles
             .send_bundle_to_relays(&self.cfg.relay_urls, &[raw], target, None)
             .await
         {
             match res {
+                Ok(v) if v.get("error").is_some_and(|e| !e.is_null()) => {
+                    println!("    [Relay] ⚠️ {url} 拒绝: {}", v["error"])
+                }
                 Ok(v) => println!("    [Relay] {url}: {v}"),
                 Err(e) => println!("    [Relay] {url} 失败: {e:#}"),
             }
         }
-        self.pending.push((hash, target));
         Ok(true)
     }
 
@@ -1100,6 +1262,15 @@ impl Bot<'_> {
             let _ = writeln!(f, "{line}");
         }
     }
+}
+
+/// Two live copies would fight over one wallet's nonce. The lock is released when the process ends.
+fn single_instance(cfg: &Config) -> Result<std::fs::File> {
+    let dir = cfg.base_dir.join("logs");
+    std::fs::create_dir_all(&dir)?;
+    let f = std::fs::File::create(dir.join("cycle_bot.lock"))?;
+    f.try_lock().map_err(|_| anyhow!("已经有一个 cycle-bot 在实盘运行"))?;
+    Ok(f)
 }
 
 pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
@@ -1131,24 +1302,59 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         rejected: HashMap::new(),
         ticks,
         pending: Vec::new(),
+        heads: None,
+        stats: Stats::default(),
     };
+    let problems = bot.preflight().await?;
+    for p in &problems {
+        println!("[配置问题] {p}");
+    }
+    let mut _lock = None;
+    if !cfg.dry_run {
+        if !problems.is_empty() {
+            println!("实盘模式下必须先解决以上问题，程序退出。");
+            std::process::exit(EXIT_NEEDS_ATTENTION);
+        }
+        match single_instance(cfg) {
+            Ok(l) => _lock = Some(l),
+            Err(e) => {
+                println!("{e:#}，程序退出。");
+                std::process::exit(EXIT_NEEDS_ATTENTION);
+            }
+        }
+    }
     if opts.once {
         let (number, base_fee) = rpc.latest_block_and_base_fee().await?;
         return bot.on_block(Head { number, base_fee }).await;
     }
     let (tx, mut rx) = watch::channel(Head::default());
+    bot.heads = Some(rx.clone());
     let follower = tokio::spawn(follow_heads(rpc.clone(), cfg.rpc_wss_url.clone(), tx));
     loop {
         tokio::select! {
             changed = rx.changed() => {
                 changed.context("head follower stopped")?;
                 let head = *rx.borrow_and_update();
-                if let Err(e) = bot.on_block(head).await {
+                bot.stats.blocks += 1;
+                let result = tokio::time::timeout(BLOCK_TIMEOUT, bot.on_block(head))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("扫描超时，跳过这个区块")));
+                if let Err(e) = result {
+                    bot.stats.failed_blocks += 1;
                     eprintln!("[warn] block={} {e:#}", head.number);
+                }
+                if bot.stats.blocks % SUMMARY_BLOCKS == 0 {
+                    bot.summary().await;
+                }
+                if bot.stats.reverted >= opts.max_reverts {
+                    bot.summary().await;
+                    println!("[保护] 累计 {} 笔交易上链后回滚，已停止，请先查明原因。", bot.stats.reverted);
+                    std::process::exit(EXIT_NEEDS_ATTENTION);
                 }
             }
             _ = tokio::signal::ctrl_c() => {
                 println!("\nStopped by user.");
+                bot.summary().await;
                 follower.abort();
                 return Ok(());
             }

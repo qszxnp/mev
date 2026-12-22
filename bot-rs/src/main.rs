@@ -82,6 +82,9 @@ enum Commands {
         /// JSON token universe: [{"symbol": "...", "address": "0x..."}]; replaces the built-in list
         #[arg(long)]
         tokens_file: Option<String>,
+        /// Live mode stops after this many transactions reverted on chain
+        #[arg(long, default_value_t = 3)]
+        max_reverts: u32,
         #[arg(long)]
         once: bool,
     },
@@ -196,6 +199,7 @@ async fn main() -> Result<()> {
             top_k,
             from,
             tokens_file,
+            max_reverts,
             once,
         } => {
             let client = RpcClient::new(rpc.unwrap_or_else(|| cfg.rpc_http_url.clone()))?;
@@ -210,6 +214,7 @@ async fn main() -> Result<()> {
                 top_k: top_k.max(1),
                 sim_from,
                 tokens_file,
+                max_reverts: max_reverts.max(1),
                 once,
             };
             cycle_bot::run(&client, &cfg, &opts).await

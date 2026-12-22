@@ -1,0 +1,21 @@
+# 安装方法见 README 第 11 节
+[Unit]
+Description=cycle-bot (multi-hop WETH arbitrage)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/mev
+# true = 只模拟；false = 用真实钱包发交易。优先于 .env 里的 DRY_RUN，只影响这个程序
+Environment=DRY_RUN=true
+ExecStart=/home/ubuntu/mev/bot-rs/target/release/mev-bot cycle-bot
+KillSignal=SIGINT
+Restart=always
+RestartSec=15
+# 78 = 配置有问题或回滚次数过多，重启解决不了，等人处理
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target
