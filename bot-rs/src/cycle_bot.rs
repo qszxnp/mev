@@ -971,12 +971,15 @@ impl Bot<'_> {
                 return Ok(false);
             }
         };
-        let gas_cost = U256::from(gas) * gas_price;
+        let gas_limit = gas + gas / 5 + 30_000;
+        // An unknown hook can burn more gas in the block than in the simulation, up to the limit.
+        // Charging the whole limit keeps every mined trade above the minimum profit even then.
+        let billed = if self.opts.hooks.is_some() { gas_limit } else { gas };
+        let gas_cost = U256::from(billed) * gas_price;
         let Some((data, bribe, kept)) = self.plan(q, &steps, gas_cost, target, false).await? else {
             println!("  [模拟] 实测 gas={gas}（{:.6} ETH），利润不够，放弃", eth(gas_cost));
             return Ok(false);
         };
-        let gas_limit = gas + gas / 5 + 30_000;
         let ret = match self.rpc.eth_call_raw_at(Some(from), executor, &data, "latest", Some(gas_limit)).await {
             Ok(b) => b,
             Err(e) => {

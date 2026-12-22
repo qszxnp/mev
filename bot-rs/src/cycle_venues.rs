@@ -994,6 +994,14 @@ impl Market {
             let to = next.unwrap_or(executor);
             // Set when the venue can only pay the executor, or pays ETH: the token still has to move.
             let mut stuck = false;
+            // Whatever passes through the executor is spent as the fixed amount `dy` afterwards. A
+            // pool that pays less than it quoted would have the difference taken from tokens the
+            // executor already holds, which its profit check, made in the loan token only, does
+            // not see. So such a step must pay `dy` in full. Where the next venue spends exactly
+            // what it received there is nothing to protect, and the profit check is enough.
+            let inner = i + 1 < legs.len();
+            let min_out = if inner && next.is_none() { dy } else { U256::ZERO };
+            let min_held = |native_out: bool| if inner || native_out { dy } else { U256::ZERO };
             match &p.kind {
                 Kind::V2 => {
                     let (o0, o1) = if zfo { (U256::ZERO, dy) } else { (dy, U256::ZERO) };
@@ -1006,7 +1014,7 @@ impl Market {
                         params: ExactInputSingleParams {
                             tokenIn: t_in, tokenOut: t_out, fee: U24::from(p.fee), recipient: to,
                             amountIn: U256::ZERO,
-                            amountOutMinimum: U256::ZERO, // minProfit guards the whole cycle
+                            amountOutMinimum: min_out,
                             sqrtPriceLimitX96: U160::ZERO,
                         },
                     }
@@ -1017,7 +1025,7 @@ impl Market {
                     b.call(i, v.v3[*d].router, IClassicRouter::exactInputSingleCall {
                         params: ClassicSwap {
                             tokenIn: t_in, tokenOut: t_out, fee: U24::from(p.fee), recipient: to, deadline: U256::MAX,
-                            amountIn: dx, amountOutMinimum: U256::ZERO, sqrtPriceLimitX96: U160::ZERO,
+                            amountIn: dx, amountOutMinimum: min_out, sqrtPriceLimitX96: U160::ZERO,
                         },
                     }.abi_encode());
                 }
@@ -1026,7 +1034,7 @@ impl Market {
                     b.call(i, v.cl_router, IClRouter::exactInputSingleCall {
                         params: ClSwap {
                             tokenIn: t_in, tokenOut: t_out, tickSpacing: i24(p.spacing), recipient: to, deadline: U256::MAX,
-                            amountIn: dx, amountOutMinimum: U256::ZERO, sqrtPriceLimitX96: U160::ZERO,
+                            amountIn: dx, amountOutMinimum: min_out, sqrtPriceLimitX96: U160::ZERO,
                         },
                     }.abi_encode());
                 }
@@ -1042,18 +1050,20 @@ impl Market {
                     {
                         end += 1;
                     }
-                    let to = legs.get(end).map_or(executor, |n| self.payee(v, *n).unwrap_or(executor));
-                    b.v4(i, v.universal_router, &self.pools, &legs[i..end], to);
+                    let next = legs.get(end).and_then(|n| self.payee(v, *n));
+                    let min_out = if end < legs.len() && next.is_none() { amounts[end] } else { U256::ZERO };
+                    b.v4(i, v.universal_router, &self.pools, &legs[i..end], next.unwrap_or(executor), min_out);
                     i = end;
                     continue;
                 }
                 Kind::Alt(a) => match a {
                     Alt::Curve { pool, i: ci, j: cj, style, eth } => {
                         let (ci, cj) = if zfo { (*ci, *cj) } else { (*cj, *ci) };
+                        let min_dy = min_held(eth[zfo as usize]);
                         let data = match style {
-                            CurveStyle::Stable => ICurveStable::exchangeCall { i: ci.into(), j: cj.into(), dx, min_dy: U256::ZERO }.abi_encode(),
-                            CurveStyle::Underlying => ICurveStable::exchange_underlyingCall { i: ci.into(), j: cj.into(), dx, min_dy: U256::ZERO }.abi_encode(),
-                            CurveStyle::Crypto => ICurveCrypto::exchangeCall { i: U256::from(ci), j: U256::from(cj), dx, min_dy: U256::ZERO }.abi_encode(),
+                            CurveStyle::Stable => ICurveStable::exchangeCall { i: ci.into(), j: cj.into(), dx, min_dy }.abi_encode(),
+                            CurveStyle::Underlying => ICurveStable::exchange_underlyingCall { i: ci.into(), j: cj.into(), dx, min_dy }.abi_encode(),
+                            CurveStyle::Crypto => ICurveCrypto::exchangeCall { i: U256::from(ci), j: U256::from(cj), dx, min_dy }.abi_encode(),
                         };
                         b.pay(i, t_in, eth[!zfo as usize], *pool, dx, data);
                         b.wrap(i, eth[zfo as usize], dy);
@@ -1062,7 +1072,7 @@ impl Market {
                     Alt::Fluid { dex, eth } => {
                         let native_out = eth[zfo as usize];
                         let to = if native_out { executor } else { to };
-                        let data = IFluidDex::swapInCall { swap0to1: zfo, amountIn: dx, amountOutMin: U256::ZERO, to }.abi_encode();
+                        let data = IFluidDex::swapInCall { swap0to1: zfo, amountIn: dx, amountOutMin: if native_out { dy } else { min_out }, to }.abi_encode();
                         b.pay(i, t_in, eth[!zfo as usize], *dex, dx, data);
                         b.wrap(i, native_out, dy);
                         stuck = native_out;
@@ -1071,7 +1081,7 @@ impl Market {
                         let data = IMetricRouter::exactInputSingleCall {
                             params: MetricSwap {
                                 pool: *pool, tokenIn: t_in, tokenOut: t_out, zeroForOne: zfo,
-                                amountIn: u128_of(dx).unwrap_or(0), amountOutMinimum: 0, recipient: to, deadline: U256::MAX,
+                                amountIn: u128_of(dx).unwrap_or(0), amountOutMinimum: u128_of(min_out).unwrap_or(u128::MAX), recipient: to, deadline: U256::MAX,
                                 priceLimitX64: if zfo { 0 } else { u128::MAX }, extensionData: Bytes::new(),
                             },
                         };
@@ -1108,7 +1118,7 @@ impl Market {
                         stuck = true;
                     }
                     Alt::Arm { .. } => {
-                        let data = IArm::swapExactTokensForTokensCall { inToken: t_in, outToken: t_out, amountIn: dx, amountOutMin: U256::ZERO, to };
+                        let data = IArm::swapExactTokensForTokensCall { inToken: t_in, outToken: t_out, amountIn: dx, amountOutMin: min_out, to };
                         b.pay(i, t_in, false, v.lido_arm, dx, data.abi_encode());
                     }
                     Alt::BancorV3 { eth } => {
@@ -1116,7 +1126,7 @@ impl Market {
                         let mark = |t, e| if e { ETH_MARK } else { t };
                         let data = IBancorV3::tradeBySourceAmountCall {
                             source: mark(t_in, eth[!zfo as usize]), target: mark(t_out, native_out), amount: dx,
-                            minReturn: U256::from(1u64), deadline: U256::MAX, beneficiary: if native_out { executor } else { to },
+                            minReturn: if native_out { dy } else { min_out.max(U256::from(1u64)) }, deadline: U256::MAX, beneficiary: if native_out { executor } else { to },
                         };
                         b.pay(i, t_in, eth[!zfo as usize], v.bancor_v3, dx, data.abi_encode());
                         b.wrap(i, native_out, dy);
@@ -1125,7 +1135,7 @@ impl Market {
                     Alt::BancorV2 { path, eth } => {
                         let native_out = eth[zfo as usize];
                         let data = IBancorV2::convertByPathCall {
-                            path: directed(path, zfo), amount: dx, minReturn: U256::from(1u64),
+                            path: directed(path, zfo), amount: dx, minReturn: if native_out { dy } else { min_out.max(U256::from(1u64)) },
                             beneficiary: if native_out { executor } else { to }, affiliate: Address::ZERO, affiliateFee: U256::ZERO,
                         };
                         b.pay(i, t_in, eth[!zfo as usize], v.bancor_v2, dx, data.abi_encode());
@@ -1196,7 +1206,7 @@ impl Steps {
         }
     }
     /// V4 legs through the Universal Router, which already holds the input.
-    fn v4(&mut self, leg: usize, router: Address, pools: &[Pool], legs: &[Leg], to: Address) {
+    fn v4(&mut self, leg: usize, router: Address, pools: &[Pool], legs: &[Leg], to: Address, min_out: U256) {
         const UNWRAP_WETH: u8 = 0x0c;
         const WRAP_ETH: u8 = 0x0b;
         const V4_SWAP: u8 = 0x10;
@@ -1215,10 +1225,12 @@ impl Steps {
         }
         let mut actions = vec![SETTLE];
         let mut params: Vec<Bytes> = vec![(c_in, WHOLE_BALANCE, false).abi_encode_params().into()];
-        for l in legs {
+        for (n, l) in legs.iter().enumerate() {
             actions.push(SWAP_EXACT_IN_SINGLE);
+            // Counted after the hook took its share, so a hook cannot quote one amount and pay another.
+            let min = if n + 1 == legs.len() { u128_of(min_out).unwrap_or(u128::MAX) } else { 0 };
             // amountIn 0 spends the credit left by the previous action.
-            let swap = V4Swap { poolKey: key(l), zeroForOne: l.zero_for_one, amountIn: 0, amountOutMinimum: 0, hookData: Bytes::new() };
+            let swap = V4Swap { poolKey: key(l), zeroForOne: l.zero_for_one, amountIn: 0, amountOutMinimum: min, hookData: Bytes::new() };
             params.push(swap.abi_encode().into());
         }
         actions.push(TAKE);
@@ -1940,6 +1952,11 @@ async fn dexscreener_v4(rpc: &RpcClient, v: &Venues, tokens: &[Token]) -> Vec<Po
     }).collect()
 }
 
+/// Curve pools on top of old lending markets that still answer quotes but refuse every swap
+/// (seen on mainnet on 2026-12-22): pools that keep their coins in Iron Bank and in Aave.
+const CURVE_DEAD: [Address; 2] =
+    [address!("2dded6Da1BF5DBdF597C45fcFaa3194e53EcfeAF"), address!("DeBF20617708857ebe4F679508E7b7863a8A8EeE")];
+
 async fn discover_curve(rpc: &RpcClient, v: &Venues, tokens: &[Token], core: &[usize]) -> Result<Vec<Pool>> {
     let mut calls = Vec::new();
     let mut asked = Vec::new();
@@ -1961,7 +1978,7 @@ async fn discover_curve(rpc: &RpcClient, v: &Venues, tokens: &[Token], core: &[u
     let mut calls = Vec::new();
     for ((i, j, native), r) in asked.into_iter().zip(res) {
         let list = r.and_then(|b| ICurveRegistry::find_pools_for_coinsCall::abi_decode_returns(&b).ok()).unwrap_or_default();
-        for pool in list {
+        for pool in list.into_iter().filter(|p| !CURVE_DEAD.contains(p)) {
             let from = if native { ETH_MARK } else { tokens[i].addr };
             calls.push((v.curve_registry, ICurveRegistry::get_coin_indicesCall { pool, from, to: tokens[j].addr }.abi_encode()));
             found.push((i, j, native, pool));
