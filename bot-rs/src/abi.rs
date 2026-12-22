@@ -154,6 +154,16 @@ sol! {
         function liquidity() external view returns (uint128);
     }
 
+    struct PopulatedTick {
+        int24 tick;
+        int128 liquidityNet;
+        uint128 liquidityGross;
+    }
+
+    interface ITickLens {
+        function getPopulatedTicksInWord(address pool, int16 tickBitmapIndex) external view returns (PopulatedTick[] memory populatedTicks);
+    }
+
     struct QuoteParams {
         address tokenIn;
         address tokenOut;

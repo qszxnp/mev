@@ -218,7 +218,7 @@ cd /home/ubuntu/mev/bot-rs && cargo build --release && cd ..
 ./bot-rs/target/release/mev-bot cycle-bot             # 持续运行，是否发送由 DRY_RUN 决定
 ```
 
-- 每个区块：读取全部池子状态 → 本地闭式解排序 → 链上精确报价 → 模拟真实交易 → 提交私有 Bundle。
+- 每个区块：读取全部池子状态 → 本地闭式解初筛 → 按真实 tick 流动性精算 → 链上精确报价 → 模拟真实交易 → 提交私有 Bundle。
 - 验证通过的机会记录在 `logs/cycle_opps.jsonl`，DRY_RUN 时也会记录，可用来评估策略。
 - 常用参数：`--max-hops`、`--min-profit-eth`、`--bribe-ratio`、`--top-k`、`--tokens-file`。
 - 不要与 `probe_hunter.py` 或 `liq-bot` 用同一个钱包同时实盘，nonce 会冲突。

@@ -8,13 +8,14 @@
 //!   1. read every pool's state with Multicall3, pinned to that block;
 //!   2. rank all cycles locally. A constant-product swap is `a*x / (1 + c*x)`, and so is any
 //!      chain of them, so the best input has a closed form. A V3 pool is treated as constant
-//!      product at its current liquidity, which is only an approximation;
-//!   3. re-quote the best cycles exactly at several sizes (QuoterV2 for V3, integer maths for V2);
-//!   4. simulate the real transaction, price gas and bribe, simulate again, then submit.
+//!      product at its current liquidity, which is only a first filter;
+//!   3. re-price those cycles locally by walking each V3 pool's real tick liquidity;
+//!   4. re-quote the best few exactly (QuoterV2 for V3, integer maths for V2);
+//!   5. simulate the real transaction, price gas and bribe, simulate again, then submit.
 
 use crate::abi::{
     ArbPlan, CallStep, ExactInputSingleParams, IAtomicArbExecutor, IERC20Meta, IQuoterV2,
-    ISwapRouter02, IUniswapV2Factory, IUniswapV2Pair, IUniswapV3Factory, IUniswapV3Pool,
+    ISwapRouter02, ITickLens, IUniswapV2Factory, IUniswapV2Pair, IUniswapV3Factory, IUniswapV3Pool,
     QuoteParams, WETH,
 };
 use crate::bundle::{sign_eip1559_tx, FlashbotsBundleClient};
@@ -37,9 +38,13 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 pub const MAX_HOPS: usize = 4;
 const V3_FEES: [u32; 4] = [100, 500, 3000, 10_000];
-/// Fractions of the estimated best input that get an exact quote. The estimate ignores V3
-/// tick crossings and so tends to be too large, hence the bias towards smaller sizes.
-const SIZE_BPS: [u64; 8] = [12_500, 10_000, 8_000, 6_000, 4_000, 2_500, 1_200, 500];
+/// Fractions of the locally computed best input that get an exact quote.
+const SIZE_BPS: [u64; 4] = [10_300, 10_000, 9_000, 6_000];
+/// Cycles that go from the closed-form filter to the tick-accurate local pricing.
+const REFINE_LIMIT: usize = 4_000;
+/// Tick liquidity changes only when someone adds or removes a position, so each pool is
+/// re-read once per this many blocks, or as soon as its price leaves the loaded range.
+const TICK_REFRESH_BLOCKS: u64 = 40;
 /// Rough gas used only for ranking; the real figure comes from eth_estimateGas.
 const GAS_BASE: u64 = 180_000;
 const GAS_V2: u64 = 75_000;
@@ -88,6 +93,7 @@ struct Venues {
     sushi_factory: Address,
     v3_factory: Address,
     quoter: Address,
+    tick_lens: Address,
     router: Address,
 }
 
@@ -106,6 +112,7 @@ impl Venues {
             sushi_factory: get("SUSHI_FACTORY", address!("C0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac"))?,
             v3_factory: get("UNIV3_FACTORY", address!("1F98431c8aD98523631AE4a59f267346ea31F984"))?,
             quoter: get("UNIV3_QUOTER_V2", address!("61fFE014bA17989E743c5F6cB21bF9697530B21e"))?,
+            tick_lens: get("UNIV3_TICK_LENS", address!("bfd8137f7d1516D3ea5cA83523914859ec47F573"))?,
             router: get("UNIV3_SWAP_ROUTER02", address!("68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"))?,
         })
     }
@@ -128,6 +135,14 @@ impl Kind {
     }
     fn is_v3(self) -> bool {
         matches!(self, Kind::V3(_))
+    }
+    fn tick_spacing(self) -> i32 {
+        match self {
+            Kind::V3(100) => 1,
+            Kind::V3(500) => 10,
+            Kind::V3(3000) => 60,
+            _ => 200,
+        }
     }
     /// Share of the input left after the pool fee.
     fn gamma(self) -> f64 {
@@ -222,6 +237,68 @@ fn leg_curve(pool: &Pool, state: &State, zero_for_one: bool) -> Option<Curve> {
         .then(|| Curve::swap(r_in, r_out, pool.kind.gamma()))
 }
 
+/// Initialised ticks of a V3 pool as (sqrt price, net liquidity), ascending, together with
+/// the sqrt price range they were read for.
+#[derive(Clone, Debug, Default)]
+struct Ticks {
+    ticks: Vec<(f64, f64)>,
+    lo: f64,
+    hi: f64,
+    loaded_at: u64,
+}
+
+fn sqrt_at_tick(tick: i32) -> f64 {
+    1.0001f64.powf(tick as f64 / 2.0)
+}
+
+fn sqrt_price(state: &State) -> f64 {
+    u256_to_f64(state.0, 0) / 2f64.powi(96)
+}
+
+/// Output of a V3 swap, crossing ticks. Input that would push the price past the loaded range
+/// earns nothing, so a pool is never credited with liquidity that has not been seen.
+fn v3_out(state: &State, t: &Ticks, gamma: f64, amount_in: f64, zero_for_one: bool) -> f64 {
+    if t.hi <= 0.0 {
+        return 0.0; // liquidity not loaded
+    }
+    let mut s = sqrt_price(state);
+    let mut liq = u256_to_f64(state.1, 0);
+    let mut left = amount_in * gamma;
+    let mut out = 0.0;
+    // First tick still ahead of the price in the direction of travel.
+    let split = t.ticks.partition_point(|&(p, _)| p <= s);
+    let mut i = if zero_for_one { split as isize - 1 } else { split as isize };
+    loop {
+        let tick = (i >= 0).then(|| t.ticks.get(i as usize)).flatten().copied();
+        let end = match tick {
+            Some((p, _)) => p,
+            None if zero_for_one => t.lo,
+            None => t.hi,
+        };
+        if zero_for_one {
+            let need = (liq * (1.0 / end - 1.0 / s)).max(0.0);
+            if left <= need {
+                let next = liq / (liq / s + left);
+                return out + liq * (s - next);
+            }
+            out += (liq * (s - end)).max(0.0);
+            left -= need;
+        } else {
+            let need = (liq * (end - s)).max(0.0);
+            if left <= need {
+                let next = s + left / liq;
+                return out + liq * (1.0 / s - 1.0 / next);
+            }
+            out += (liq * (1.0 / s - 1.0 / end)).max(0.0);
+            left -= need;
+        }
+        let Some((p, net)) = tick else { return out };
+        s = p;
+        liq = (if zero_for_one { liq - net } else { liq + net }).max(0.0);
+        i += if zero_for_one { -1 } else { 1 };
+    }
+}
+
 struct Graph {
     symbols: Vec<String>,
     tokens: Vec<Address>,
@@ -270,7 +347,45 @@ impl Graph {
                 .sum::<u64>()
     }
 
-    /// Every WETH cycle whose estimated gross profit covers ranking gas plus `keep`, best first.
+    /// Output of a whole cycle for `x` WETH in, using real tick liquidity.
+    fn cycle_out(&self, legs: &[Leg], states: &[Option<State>], ticks: &[Ticks], x: f64) -> f64 {
+        legs.iter().fold(x, |x, l| {
+            let pool = &self.pools[l.pool];
+            let Some(st) = &states[l.pool] else { return 0.0 };
+            if pool.kind.is_v3() {
+                return v3_out(st, &ticks[l.pool], pool.kind.gamma(), x, l.zero_for_one);
+            }
+            let (r0, r1) = (u256_to_f64(st.0, 0), u256_to_f64(st.1, 0));
+            let (i, o) = if l.zero_for_one { (r0, r1) } else { (r1, r0) };
+            let x = x * pool.kind.gamma();
+            x * o / (i + x)
+        })
+    }
+
+    /// Replaces the closed-form estimate with the best input found on real tick liquidity.
+    /// Profit is concave in the input, so a ternary search (on a log scale) finds the peak.
+    fn refine(&self, c: &mut Candidate, states: &[Option<State>], ticks: &[Ticks], cap: f64, gas_price: f64) {
+        let profit = |lx: f64| {
+            let x = lx.exp();
+            self.cycle_out(&c.legs, states, ticks, x) - x
+        };
+        let mut hi = (c.est_input * 8.0).min(cap).max(2.0).ln();
+        let mut lo = (hi - 16.0).max(0.0);
+        for _ in 0..50 {
+            let (a, b) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if profit(a) < profit(b) {
+                lo = a;
+            } else {
+                hi = b;
+            }
+        }
+        let best = (lo + hi) / 2.0;
+        c.est_net = profit(best) - self.rank_gas(&c.legs) as f64 * gas_price;
+        c.est_input = best.exp();
+    }
+
+    /// WETH cycles worth pricing properly, best closed-form estimate first. Liquidity can grow
+    /// past the current tick, so the estimate only has to reach a third of gas plus `keep`.
     fn rank(
         &self,
         states: &[Option<State>],
@@ -294,7 +409,7 @@ impl Graph {
         self.dfs(0, Curve::IDENTITY, &curves, max_hops, &mut path, &mut visited, &mut |legs, curve| {
             if let Some((x, gross)) = curve.best(cap) {
                 let net = gross - self.rank_gas(legs) as f64 * gas_price;
-                if net > keep {
+                if 3.0 * gross > gross - net + keep {
                     out.push(Candidate { legs: legs.to_vec(), est_input: x, est_net: net });
                 }
             }
@@ -418,7 +533,7 @@ async fn load_states(rpc: &RpcClient, g: &Graph, tag: &str) -> Result<Vec<Option
     }
     let mut attempt = 0;
     let res = loop {
-        match rpc.multicall3_at(&calls, tag, 150).await {
+        match rpc.multicall3_at(&calls, tag, 300).await {
             Ok(r) => break r,
             Err(e) if attempt >= 5 => return Err(e),
             Err(_) => {
@@ -444,6 +559,80 @@ async fn load_states(rpc: &RpcClient, g: &Graph, tag: &str) -> Result<Vec<Option
             (!a.is_zero() && !b.is_zero()).then_some((a, b))
         })
         .collect())
+}
+
+fn word_of(tick: i32, spacing: i32) -> i32 {
+    tick.div_euclid(spacing) >> 8
+}
+
+/// Reads tick liquidity for pools that have none yet, whose price left the loaded range, or
+/// whose turn it is. Each pool gets the bitmap word around the price and one on either side.
+async fn refresh_ticks(
+    rpc: &RpcClient,
+    v: &Venues,
+    g: &Graph,
+    states: &[Option<State>],
+    ticks: &mut [Ticks],
+    block: u64,
+    tag: &str,
+) -> Result<()> {
+    let mut calls = Vec::new();
+    let mut plan = Vec::new();
+    for (i, p) in g.pools.iter().enumerate() {
+        let (Kind::V3(_), Some(st)) = (p.kind, &states[i]) else { continue };
+        let s = sqrt_price(st);
+        let t = &ticks[i];
+        let inside = s > t.lo * 1.0005 && s < t.hi * 0.9995;
+        // Spread the periodic refresh evenly over the blocks.
+        let due = block >= t.loaded_at + TICK_REFRESH_BLOCKS
+            || (block + i as u64) % TICK_REFRESH_BLOCKS == 0;
+        if t.hi > 0.0 && inside && !due {
+            continue;
+        }
+        let spacing = p.kind.tick_spacing();
+        let word = word_of((2.0 * s.ln() / 1.0001f64.ln()).floor() as i32, spacing);
+        for w in word - 1..=word + 1 {
+            calls.push((
+                v.tick_lens,
+                ITickLens::getPopulatedTicksInWordCall { pool: p.addr, tickBitmapIndex: w as i16 }
+                    .abi_encode(),
+            ));
+        }
+        plan.push((i, word, spacing));
+    }
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let res = rpc.multicall3_at(&calls, tag, 60).await?;
+    let mut failed = 0;
+    for ((i, word, spacing), r) in plan.into_iter().zip(res.chunks(3)) {
+        let words: Option<Vec<_>> = r
+            .iter()
+            .map(|b| ITickLens::getPopulatedTicksInWordCall::abi_decode_returns(b.as_ref()?).ok())
+            .collect();
+        let Some(words) = words else {
+            // Unknown liquidity counts as none: the pool sits out until the next refresh.
+            failed += 1;
+            ticks[i] = Ticks::default();
+            continue;
+        };
+        let mut list: Vec<(f64, f64)> = words
+            .into_iter()
+            .flatten()
+            .map(|t| (sqrt_at_tick(t.tick.as_i32()), t.liquidityNet as f64))
+            .collect();
+        list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ticks[i] = Ticks {
+            ticks: list,
+            lo: sqrt_at_tick(((word - 1) * 256 * spacing).max(-887_272)),
+            hi: sqrt_at_tick(((word + 2) * 256 * spacing).min(887_272)),
+            loaded_at: block,
+        };
+    }
+    if failed > 0 {
+        eprintln!("[warn] {failed} 个 V3 池子的流动性读取失败，本轮不参与");
+    }
+    Ok(())
 }
 
 /// Exact output of every candidate at every size, leg by leg. V3 legs of all rows share one
@@ -682,6 +871,7 @@ struct Bot<'a> {
     /// rarely move between blocks, so this keeps false positives from using up every slot.
     rejected: HashMap<Vec<Leg>, Vec<State>>,
     pending: Vec<(String, u64)>,
+    ticks: Vec<Ticks>,
 }
 
 impl Bot<'_> {
@@ -726,14 +916,25 @@ impl Bot<'_> {
         // The base fee can rise by at most 1/8 in the block we target.
         let gas_price = head.base_fee * U256::from(9u64) / U256::from(8u64) + U256::from(1u64);
 
-        let ranked = self.graph.rank(
-            &states,
-            self.opts.max_hops,
-            u256_to_f64(self.opts.max_loan, 0),
-            u256_to_f64(gas_price, 0),
-            u256_to_f64(self.opts.min_keep_wei, 0),
-        );
+        refresh_ticks(
+            self.rpc, &self.venues, &self.graph, &states, &mut self.ticks, head.number, &tag,
+        )
+        .await?;
+
+        let (cap, gas_f) = (u256_to_f64(self.opts.max_loan, 0), u256_to_f64(gas_price, 0));
+        let keep_f = u256_to_f64(self.opts.min_keep_wei, 0);
+        let mut ranked = self.graph.rank(&states, self.opts.max_hops, cap, gas_f, keep_f);
         let total = ranked.len();
+        ranked.truncate(REFINE_LIMIT);
+        for c in &mut ranked {
+            self.graph.refine(c, &states, &self.ticks, cap, gas_f);
+        }
+        ranked.sort_by(|a, b| b.est_net.total_cmp(&a.est_net));
+        let closest = ranked.first().map_or("-".to_string(), |c| {
+            format!("{:+.6} ETH {}", c.est_net / 1e18, self.graph.describe(&c.legs))
+        });
+        ranked.retain(|c| c.est_net > keep_f);
+        let real = ranked.len();
         let fresh: Vec<Candidate> = ranked
             .into_iter()
             .filter(|c| self.rejected.get(&c.legs) != Some(&self.fingerprint(&c.legs, &states)))
@@ -766,21 +967,23 @@ impl Bot<'_> {
         let mut good: Vec<(f64, Quote)> = best.into_values().collect();
         good.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!(
-            "[{}] block={} baseFee={:.4}gwei 估算候选={total} 精确报价={} 最佳净利={} 耗时={}ms",
+            "[{}] block={} baseFee={:.4}gwei 初筛={total} 精算有利润={real} 链上验证={} 耗时={}ms | 最好的路线: {closest}",
             Local::now().format("%H:%M:%S"),
             head.number,
             u256_to_f64(head.base_fee, 9),
             fresh.len(),
-            good.first().map_or("-".into(), |(n, q)| format!(
-                "{n:+.6} ETH {}",
-                self.graph.describe(&q.legs)
-            )),
             started.elapsed().as_millis()
         );
+        if let Some((n, q)) = good.first() {
+            println!("  [链上报价] 净利={n:+.6} ETH {}", self.graph.describe(&q.legs));
+        }
         for (net, q) in good.into_iter().filter(|(n, _)| *n > keep).take(3) {
             if self.try_execute(head, gas_price, net, &q).await? {
                 break; // one nonce, one bundle per block
             }
+            // Reverted or not worth its gas: the same pools would give the same answer again.
+            let fp = self.fingerprint(&q.legs, &states);
+            self.rejected.insert(q.legs, fp);
         }
         Ok(())
     }
@@ -915,6 +1118,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         eth(opts.min_keep_wei),
         opts.bribe_ratio.clamp(0.0, 0.95) * 100.0
     );
+    let ticks = vec![Ticks::default(); graph.pools.len()];
     let mut bot = Bot {
         rpc,
         cfg,
@@ -925,6 +1129,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         executor: parse(&cfg.arb_executor_contract_address),
         from,
         rejected: HashMap::new(),
+        ticks,
         pending: Vec::new(),
     };
     if opts.once {
@@ -985,6 +1190,30 @@ mod tests {
         let state = (U256::from(2u64) << 96, e18(1_000_000));
         assert!((leg_curve(&pool, &state, true).unwrap().a - 4.0 * 0.9995).abs() < 1e-9);
         assert!((leg_curve(&pool, &state, false).unwrap().a - 0.25 * 0.9995).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tick_walk_uses_changing_liquidity_and_stops_at_the_loaded_range() {
+        // Price 1, L = 1e6 inside [0.99, 1.01], 1e5 outside it.
+        let t = Ticks { ticks: vec![(0.99, 9e5), (1.01, -9e5)], lo: 0.5, hi: 2.0, loaded_at: 0 };
+        let st = (U256::from(1u64) << 96, U256::from(1_000_000u64));
+        // Small swaps match the constant-product formula in both directions.
+        for zfo in [true, false] {
+            let x = 5_000.0;
+            assert!((v3_out(&st, &t, 1.0, x, zfo) - x * 1e6 / (1e6 + x)).abs() < 1e-6);
+        }
+        // To 1.01 costs 1e4; the remaining 1e4 moves the price by 0.1 at a tenth of the liquidity.
+        let want = 1e6 * (1.0 - 1.0 / 1.01) + 1e5 * (1.0 / 1.01 - 1.0 / 1.11);
+        assert!((v3_out(&st, &t, 1.0, 2e4, false) - want).abs() < 1e-6);
+        let want = 1e6 * 0.01 + 1e5 * (0.99 - 1.0 / (1.0 / 0.99 + 0.1));
+        let to_tick = 1e6 * (1.0 / 0.99 - 1.0);
+        assert!((v3_out(&st, &t, 1.0, to_tick + 1e4, true) - want).abs() < 1e-6);
+        // Beyond the loaded range extra input earns nothing.
+        assert_eq!(v3_out(&st, &t, 1.0, 1e9, false), v3_out(&st, &t, 1.0, 1e12, false));
+        for zfo in [true, false] {
+            assert_eq!(v3_out(&st, &Ticks::default(), 1.0, 1e3, zfo), 0.0);
+        }
+        assert_eq!((word_of(-1, 10), word_of(2559, 10), word_of(2560, 10)), (-1, 0, 1));
     }
 
     fn triangle() -> (Graph, Vec<Option<State>>) {

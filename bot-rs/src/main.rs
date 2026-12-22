@@ -74,7 +74,7 @@ enum Commands {
         #[arg(long, default_value_t = 200.0)]
         max_loan_eth: f64,
         /// How many candidate cycles get an exact on-chain quote per block
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 6)]
         top_k: usize,
         /// Address used as `from` for simulation (defaults to EXECUTOR_ADDRESS / the configured key)
         #[arg(long)]
