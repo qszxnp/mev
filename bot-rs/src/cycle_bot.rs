@@ -195,6 +195,12 @@ impl Quote {
     }
 }
 
+/// A V3 pool paying less than this share of the local price is not trusted.
+const LOCAL_PRICE_TOLERANCE: f64 = 0.95;
+const MUTE_BLOCKS: u64 = 100;
+/// Verification rounds per block: a round only repeats when it exposed a bad pool.
+const VERIFY_ROUNDS: usize = 4;
+
 /// `out(x) = a*x / (1 + c*x)`: one swap, or any chain of swaps.
 #[derive(Clone, Copy, Debug)]
 struct Curve {
@@ -645,10 +651,13 @@ async fn exact_quotes(
     v: &Venues,
     g: &Graph,
     states: &[Option<State>],
+    ticks: &[Ticks],
     cands: &[Candidate],
     cap: U256,
     tag: &str,
-) -> Result<Vec<Quote>> {
+) -> Result<(Vec<Quote>, HashMap<Leg, &'static str>)> {
+    // V3 leg -> what is wrong with it, or None once any size matched the local price.
+    let mut verdict: HashMap<Leg, Option<&'static str>> = HashMap::new();
     let mut rows: Vec<Option<Quote>> = Vec::new();
     for c in cands {
         let base = f64_to_u256(c.est_input);
@@ -701,13 +710,33 @@ async fn exact_quotes(
             let out = r
                 .and_then(|b| b.get(..32).map(U256::from_be_slice))
                 .filter(|o| !o.is_zero());
+            if let Some(q) = &rows[i] {
+                let leg = q.legs[hop];
+                let pool = &g.pools[leg.pool];
+                let local = states[leg.pool].as_ref().map_or(0.0, |st| {
+                    let x = u256_to_f64(q.amounts[hop], 0);
+                    v3_out(st, &ticks[leg.pool], pool.kind.gamma(), x, leg.zero_for_one)
+                });
+                let problem = match out {
+                    None => Some("链上报价失败"),
+                    Some(o) if u256_to_f64(o, 0) < local * LOCAL_PRICE_TOLERANCE => {
+                        Some("链上报价远低于本地估价")
+                    }
+                    Some(_) => None,
+                };
+                let v = verdict.entry(leg).or_insert(problem);
+                if problem.is_none() {
+                    *v = None;
+                }
+            }
             match (out, rows[i].as_mut()) {
                 (Some(o), Some(q)) => q.amounts.push(o),
                 _ => rows[i] = None,
             }
         }
     }
-    Ok(rows.into_iter().flatten().collect())
+    let bad = verdict.into_iter().filter_map(|(l, p)| Some((l, p?))).collect();
+    Ok((rows.into_iter().flatten().collect(), bad))
 }
 
 /// Tokens are pushed straight to whoever needs them next, so no approvals are used:
@@ -806,6 +835,8 @@ struct Bot<'a> {
     /// Cycles whose exact quote failed, keyed by the pool states it was made against. Pools
     /// rarely move between blocks, so this keeps false positives from using up every slot.
     rejected: HashMap<Vec<Leg>, Vec<State>>,
+    /// Pool directions whose on-chain price contradicts the local one: (until block, state).
+    muted: HashMap<Leg, (u64, State)>,
     pending: Vec<(String, u64)>,
     ticks: Vec<Ticks>,
     /// Newest head, to notice that the block being worked on is already out of date.
@@ -959,6 +990,8 @@ impl Bot<'_> {
         let keep_f = u256_to_f64(self.opts.min_keep_wei, 0);
         let mut ranked = self.graph.rank(&states, self.opts.max_hops, cap, gas_f, keep_f);
         let total = ranked.len();
+        self.muted.retain(|l, (until, st)| head.number < *until && states[l.pool] == Some(*st));
+        ranked.retain(|c| !c.legs.iter().any(|l| self.muted.contains_key(l)));
         ranked.truncate(REFINE_LIMIT);
         for c in &mut ranked {
             self.graph.refine(c, &states, &self.ticks, cap, gas_f);
@@ -969,14 +1002,45 @@ impl Bot<'_> {
         });
         ranked.retain(|c| c.est_net > keep_f);
         let real = ranked.len();
-        let fresh: Vec<Candidate> = ranked
-            .into_iter()
-            .filter(|c| self.rejected.get(&c.legs) != Some(&self.fingerprint(&c.legs, &states)))
-            .take(self.opts.top_k)
-            .collect();
-        let quotes =
-            exact_quotes(self.rpc, &self.venues, &self.graph, &states, &fresh, self.opts.max_loan, &tag)
-                .await?;
+        // One mispriced pool can put thousands of false cycles on top. Such a pool is muted as soon
+        // as the chain disagrees with it, and the freed places go to the next cycles right away.
+        let mut fresh: Vec<Candidate> = Vec::new();
+        let mut quotes: Vec<Quote> = Vec::new();
+        for _ in 0..VERIFY_ROUNDS {
+            let batch: Vec<Candidate> = ranked
+                .iter()
+                .filter(|c| !c.legs.iter().any(|l| self.muted.contains_key(l)))
+                .filter(|c| !fresh.iter().any(|f| f.legs == c.legs))
+                .filter(|c| self.rejected.get(&c.legs) != Some(&self.fingerprint(&c.legs, &states)))
+                .take(self.opts.top_k)
+                .cloned()
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            let (found, bad) = exact_quotes(
+                self.rpc, &self.venues, &self.graph, &states, &self.ticks, &batch, self.opts.max_loan, &tag,
+            )
+            .await?;
+            fresh.extend(batch);
+            quotes.extend(found);
+            if bad.is_empty() {
+                break;
+            }
+            for (leg, why) in bad {
+                let Some(st) = states[leg.pool] else { continue };
+                let g = &self.graph;
+                println!(
+                    "[停用] {} -[{}]-> {} 池子 {:#x}：{why}，{MUTE_BLOCKS} 个区块内或池子变化前不用",
+                    g.symbols[g.token_in(leg)],
+                    g.pools[leg.pool].kind.label(),
+                    g.symbols[g.token_out(leg)],
+                    g.pools[leg.pool].addr
+                );
+                self.muted.insert(leg, (head.number + MUTE_BLOCKS, st));
+                self.ticks[leg.pool] = Ticks::default(); // read its liquidity again next block
+            }
+        }
 
         // Best size of each cycle, by exact gross profit minus ranking gas.
         let mut best: HashMap<Vec<Leg>, (f64, Quote)> = HashMap::new();
@@ -1190,6 +1254,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         executor: parse(&cfg.arb_executor_contract_address),
         from,
         rejected: HashMap::new(),
+        muted: HashMap::new(),
         ticks,
         pending: Vec::new(),
         heads: None,
