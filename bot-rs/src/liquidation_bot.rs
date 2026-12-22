@@ -37,6 +37,8 @@ const HOT_HF: f64 = 1.08;
 const COLD_BLOCKS: u64 = 50;
 /// How long a position that could not be liquidated profitably is left alone.
 const COOLDOWN_BLOCKS: u64 = 10;
+/// Smaller Aave debts cannot pay for the gas.
+const MIN_AAVE_DEBT_USD: u64 = 100;
 const DISCOVERY_BLOCKS: u64 = 5;
 const API_REFRESH: Duration = Duration::from_secs(1800);
 const SUMMARY_BLOCKS: u64 = 300;
@@ -421,6 +423,8 @@ struct Bot<'a> {
     /// Position -> block until which it is ignored.
     cooldown: HashMap<String, u64>,
     prices: HashMap<Address, f64>,
+    /// Positions below the liquidation line that were not worth it, this block.
+    ignored: usize,
     heads: Option<watch::Receiver<Head>>,
     last_api: Option<Instant>,
     stats: Stats,
@@ -441,20 +445,32 @@ impl Bot<'_> {
         }
     }
 
+    /// Read the prices of all `tokens` in one request.
+    async fn load_prices(&mut self, tokens: impl Iterator<Item = Address>) -> Result<()> {
+        let missing: Vec<Address> = tokens
+            .filter(|t| !self.prices.contains_key(t))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let calls: Vec<_> = missing
+            .iter()
+            .map(|t| (AAVE_ORACLE, IAaveOracle::getAssetPriceCall { asset: *t }.abi_encode()))
+            .collect();
+        for (t, b) in missing.iter().zip(self.rpc.multicall3(&calls).await?) {
+            let p = b
+                .as_ref()
+                .and_then(|b| b.get(..32))
+                .map_or(0.0, |b| u256_to_f64(U256::from_be_slice(b), 8));
+            self.prices.insert(*t, p);
+        }
+        Ok(())
+    }
+
     /// USD price from Aave's oracle, or `None` for a token it does not list. Anyone can open a
     /// Morpho market with a worthless token, so an unlisted token's "profit" counts for nothing.
     async fn price(&mut self, token: Address) -> Result<Option<f64>> {
-        if let Some(p) = self.prices.get(&token) {
-            return Ok(Some(*p).filter(|p| *p > 0.0));
-        }
-        let data = IAaveOracle::getAssetPriceCall { asset: token }.abi_encode();
-        let raw = self.rpc.multicall3(&[(AAVE_ORACLE, data)]).await?;
-        let p = raw[0]
-            .as_ref()
-            .and_then(|b| b.get(..32))
-            .map_or(0.0, |b| u256_to_f64(U256::from_be_slice(b), 8));
-        self.prices.insert(token, p);
-        Ok(Some(p).filter(|p| *p > 0.0))
+        self.load_prices(std::iter::once(token)).await?;
+        Ok(self.prices.get(&token).copied().filter(|p| *p > 0.0))
     }
 
     /// Watched entries due this block: risky or never seen ones, plus a rotating slice.
@@ -479,21 +495,45 @@ impl Bot<'_> {
             aave_accounts(self.rpc, &aave_due),
         )?;
 
-        // Anything checked but not returned has no debt or cannot be priced: check it rarely.
+        self.load_prices(morpho.iter().map(|c| c.loan_tok).chain([WETH])).await?;
+
+        // Only positions worth liquidating stay on the every-block list. No debt, no trusted
+        // price or a bonus below the minimum profit: look again every `COLD_BLOCKS`.
         for e in &morpho_due {
             self.health.insert(e.clone(), f64::MAX);
         }
-        for c in &morpho {
-            self.health.insert(c.key.clone(), c.hf);
+        let mut worth = Vec::new();
+        for c in morpho {
+            let usd = self.prices.get(&c.loan_tok).copied().unwrap_or(0.0);
+            if c.est_bonus_loan * usd >= self.opts.min_net_usd {
+                self.health.insert(c.key.clone(), c.hf);
+                worth.push(c);
+            } else if c.hf < 1.0 {
+                self.ignored += 1;
+                if self.opts.once && self.ignored <= 10 {
+                    let why = if usd > 0.0 {
+                        format!("奖励只有 ${:.4}", c.est_bonus_loan * usd)
+                    } else {
+                        "借款币在 Aave 预言机没有报价".into()
+                    };
+                    println!(
+                        "  [忽略] Morpho {}/{} {} HF={:.4} 债务 {:.4}：{why}",
+                        c.col_symbol, c.loan_symbol, short_addr(&c.borrower_str), c.hf, c.debt_human
+                    );
+                }
+            }
         }
+        let morpho = worth;
+        let min_debt = U256::from(MIN_AAVE_DEBT_USD) * U256::from(100_000_000u64);
         for a in &accounts {
-            self.health.insert(a.user.clone(), a.hf);
+            let hf = if a.debt_base >= min_debt { a.hf } else { f64::MAX };
+            self.health.insert(a.user.clone(), hf);
         }
 
         let limit = if self.opts.check_near { 1.04 } else { 1.0 };
         let mut risky: Vec<_> = accounts
             .into_iter()
-            .filter(|a| a.hf < limit && a.debt_base >= U256::from(100_0000_0000u64))
+            .filter(|a| a.hf < limit && a.debt_base >= min_debt)
             .filter(|a| self.cooldown.get(&a.user).is_none_or(|b| *b <= head.number))
             .collect();
         risky.sort_by(|a, b| a.hf.total_cmp(&b.hf));
@@ -533,7 +573,9 @@ impl Bot<'_> {
 
     async fn on_block(&mut self, head: Head) -> Result<()> {
         let started = Instant::now();
+        let requests = self.rpc.requests_sent();
         self.prices.clear();
+        self.ignored = 0;
         self.cooldown.retain(|_, b| *b > head.number);
         let positions = tokio::time::timeout(SCAN_TIMEOUT, self.scan(head))
             .await
@@ -542,36 +584,39 @@ impl Bot<'_> {
 
         // Most valuable first.
         let mut queue = Vec::new();
-        let mut skipped = 0;
         for p in positions {
-            let (token, _, _) = p.loan();
-            let price = self.price(token).await?;
+            let price = self.price(p.loan().0).await?;
             let gain = SIZES_BPS.iter().find_map(|s| p.size(*s)).map(|s| p.oracle_gain(&s));
             match (price, gain) {
-                (Some(usd), Some(g)) if g * usd >= self.opts.min_net_usd || p.hf() >= 1.0 => {
-                    queue.push((g * usd, usd, p))
-                }
+                (Some(usd), Some(g)) if g * usd >= self.opts.min_net_usd => queue.push((g * usd, usd, p)),
                 _ => {
-                    skipped += 1;
+                    self.ignored += 1;
                     self.cooldown.insert(p.key().to_string(), head.number + COOLDOWN_BLOCKS);
                 }
             }
         }
         queue.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!(
-            "[{}] block={} baseFee={:.4}gwei ETH=${eth_usd:.0} | 监控 Morpho={} Aave={} | 可清算={} 太小或币种不可信={skipped} | 接近清算 {} | {}ms",
+            "[{}] block={} baseFee={:.4}gwei ETH=${eth_usd:.0} | 监控 Morpho={} Aave={} | 可清算={} 忽略={} | 值得盯的 {} | {}ms {}次请求",
             Local::now().format("%H:%M:%S"),
             head.number,
             u256_to_f64(head.base_fee, 9),
             self.watch.morpho_positions.len(),
             self.watch.aave_users.len(),
             queue.iter().filter(|(_, _, p)| p.hf() < 1.0).count(),
+            self.ignored,
             self.nearest(),
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            self.rpc.requests_sent() - requests
         );
         for (gain, usd, p) in queue {
-            println!("[发现清算机会] {} | 理论奖励 ${gain:.2}", p.describe());
-            self.stats.found += 1;
+            let near = p.hf() >= 1.0;
+            println!(
+                "[{}] {} | 理论奖励 ${gain:.2}",
+                if near { "接近清算" } else { "发现清算机会" },
+                p.describe()
+            );
+            self.stats.found += u64::from(!near);
             let sent = self.stats.sent;
             // One bad position must not stop the others.
             match self.liquidate(&p, head, usd, eth_usd).await {
@@ -923,8 +968,8 @@ impl Bot<'_> {
             None => "-".into(),
         };
         println!(
-            "[统计] 区块={} 失败={} 发现={} 验证通过={} 已提交={} 成功={} 回滚={} 未打包={} | 钱包={wallet} ETH",
-            s.blocks, s.failed_blocks, s.found, s.verified, s.sent, s.mined, s.reverted, s.missed
+            "[统计] RPC请求={} 区块={} 失败={} 发现={} 验证通过={} 已提交={} 成功={} 回滚={} 未打包={} | 钱包={wallet} ETH",
+            self.rpc.requests_sent(), s.blocks, s.failed_blocks, s.found, s.verified, s.sent, s.mined, s.reverted, s.missed
         );
     }
 
@@ -1016,6 +1061,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         health: HashMap::new(),
         cooldown: HashMap::new(),
         prices: HashMap::new(),
+        ignored: 0,
         heads: None,
         last_api: None,
         stats: Stats::default(),

@@ -572,7 +572,8 @@ pub async fn collect_morpho_positions(
         ));
         pos_indices.push(idx);
     }
-    let res = rpc.multicall3(&calls).await?;
+    // These reads are cheap, so more of them fit in one request than the default.
+    let res = rpc.multicall3_at(&calls, "latest", 400).await?;
 
     let mut oracle_price: HashMap<Address, U256> = HashMap::new();
     for (i, o) in oracles.iter().enumerate() {

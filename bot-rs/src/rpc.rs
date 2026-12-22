@@ -5,6 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,8 @@ pub struct RpcClient {
     url: String,
     rate: Arc<Mutex<RateState>>,
     max_rps: u32,
+    /// Requests sent so far, retries included: this is what a provider's quota counts.
+    sent: Arc<AtomicU64>,
     /// Largest multicall this node has been willing to answer; lowered when one is refused and
     /// lifted again after `MULTICALL_RETRY`, so a passing fault does not slow the bot for good.
     max_multicall: Arc<Mutex<(usize, Instant)>>,
@@ -95,6 +98,7 @@ impl RpcClient {
                 count: 0,
             })),
             max_rps,
+            sent: Arc::new(AtomicU64::new(0)),
             max_multicall: Arc::new(Mutex::new((usize::MAX, Instant::now()))),
         })
     }
@@ -103,6 +107,7 @@ impl RpcClient {
     /// each JSON-RPC call inside a batch toward the per-second limit, so we
     /// budget every RPC item before sending.
     async fn acquire(&self, n: u32) {
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
         let n = n.min(self.max_rps).max(1);
         loop {
             let wait = {
@@ -127,6 +132,10 @@ impl RpcClient {
                 Some(d) => tokio::time::sleep(d + Duration::from_millis(5)).await,
             }
         }
+    }
+
+    pub fn requests_sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     #[allow(dead_code)]
