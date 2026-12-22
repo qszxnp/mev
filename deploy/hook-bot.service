@@ -1,0 +1,21 @@
+# 安装方法见 README 第 11 节（把 cycle-bot 换成 hook-bot）
+[Unit]
+Description=hook-bot (new Uniswap V4 hook pools)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/mev
+# 只模拟。实盘要同时改成 false，并在 ExecStart 末尾加 --live
+Environment=DRY_RUN=true
+ExecStart=/home/ubuntu/mev/bot-rs/target/release/mev-bot hook-bot
+KillSignal=SIGINT
+Restart=always
+RestartSec=15
+# 78 = 配置有问题或回滚次数过多，重启解决不了，等人处理
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

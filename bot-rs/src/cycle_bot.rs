@@ -21,8 +21,9 @@ use crate::bundle::{sign_eip1559_tx, FlashbotsBundleClient};
 use crate::config::Config;
 use crate::cycle_venues::{
     convert_quote, convert_steps, discover, f64_to_u256, multicall, refresh_ticks, sqrt_price, tick_walk, word,
-    DiscoverOptions, Kind, Leg, Market, Quote as Price, State, Ticks, Venues, LOAN_TOKENS,
+    DiscoverOptions, HookScope, Kind, Leg, Market, PoolKey, Quote as Price, State, Ticks, Venues, LOAN_TOKENS,
 };
+use crate::hook_bot::{self, Tracker, Windows};
 use crate::live::{follow_heads, single_instance, wallet_problems, Head, EXIT_NEEDS_ATTENTION};
 use crate::math::u256_to_f64;
 use crate::rpc::{parse_hex_u256, parse_hex_u64, RpcClient};
@@ -80,6 +81,8 @@ pub struct Options {
     pub skip_venues: Vec<String>,
     pub max_reverts: u32,
     pub once: bool,
+    /// Set for `hook-bot`: watch new V4 pools with a hook, and only trade cycles through one.
+    pub hooks: Option<hook_bot::Options>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,7 +295,7 @@ impl Search<'_> {
 
 /// Cycles worth pricing properly, best closed-form estimate first, and how many there were. Liquidity can grow past the
 /// current tick, so the estimate only has to reach a third of gas plus `keep`.
-fn rank(m: &Market, adj: &[Vec<Edge>], starts: &[Start], max_hops: usize, gas_price: f64, keep: f64) -> (Vec<Candidate>, usize) {
+fn rank(m: &Market, adj: &[Vec<Edge>], starts: &[Start], max_hops: usize, gas_price: f64, keep: f64, hooked_only: bool) -> (Vec<Candidate>, usize) {
     let mut out: Vec<Candidate> = Vec::new();
     // One absurdly priced pool can make a million paths look good: keep only the best.
     let mut floor = f64::NEG_INFINITY;
@@ -303,6 +306,9 @@ fn rank(m: &Market, adj: &[Vec<Edge>], starts: &[Start], max_hops: usize, gas_pr
         let price = m.price[s.token];
         let mut visited = closed.clone();
         Search::new(adj, s.token, max_hops, &closed).walk(s.token, Curve::IDENTITY, &mut Vec::new(), &mut visited, &mut |legs, curve| {
+            if hooked_only && !legs.iter().any(|l| m.pools[l.pool].hooked()) {
+                return;
+            }
             if let Some((x, gross)) = curve.best(s.cap) {
                 let (gross, gas) = (gross * price, rank_gas(m, s.token, legs) as f64 * gas_price);
                 if 3.0 * gross <= gas + keep {
@@ -483,6 +489,11 @@ struct Bot<'a> {
     rejected: HashMap<Vec<Leg>, Vec<State>>,
     /// Pool directions whose on-chain price contradicts the local one: (until block, state).
     muted: HashMap<Leg, (u64, State)>,
+    /// How often each was muted. A hook that takes quotes but refuses swaps rarely changes its
+    /// mind, so in hook mode every mute lasts twice as long as the one before.
+    strikes: HashMap<Leg, u32>,
+    hooks: Option<Tracker>,
+    windows: Windows,
     pending: Vec<(String, u64)>,
     ticks: Vec<Ticks>,
     /// Newest head, to notice that the block being worked on is already out of date.
@@ -555,6 +566,9 @@ impl Bot<'_> {
             s.blocks, s.failed_blocks, s.verified, s.sent, s.mined, s.reverted, s.missed,
             self.rpc.requests_sent(), self.holdings().await
         );
+        if self.hooks.is_some() {
+            println!("[统计] {}", self.windows.summary());
+        }
     }
 
     /// Profit waiting in the contract, in every token it can be earned in.
@@ -675,7 +689,9 @@ impl Bot<'_> {
     async fn rediscover(&mut self) -> Result<()> {
         println!("[更新] 重新查找池子……");
         // Swapped in only when complete, so a failure leaves the working list untouched.
-        self.market = discover(self.rpc, &self.venues, &discover_options(self.opts)).await?;
+        let keys = hook_keys(self.opts, self.hooks.as_ref());
+        self.market = discover(self.rpc, &self.venues, &discover_options(self.opts, &keys, false)).await?;
+        self.strikes.clear();
         self.ticks = vec![Ticks::default(); self.market.pools.len()];
         self.rejected.clear();
         self.muted.clear();
@@ -687,17 +703,56 @@ impl Bot<'_> {
         Ok(())
     }
 
+    /// Hook mode, after every scan: reads which pools were created and takes in those that can
+    /// already be traded against something else.
+    async fn track_hooks(&mut self, head: Head) -> Result<()> {
+        let Some(t) = self.hooks.as_mut() else { return Ok(()) };
+        for k in t.follow(head.number).await? {
+            println!("[新池] {:#x} / {:#x} 费率={} hook={:#x}", k.currency0, k.currency1, k.fee, k.hooks);
+        }
+        let keys = t.due(head.number);
+        if !keys.is_empty() {
+            match discover(self.rpc, &self.venues, &discover_options(self.opts, &keys, true)).await {
+                Ok(found) => {
+                    for i in self.market.absorb(found) {
+                        self.ticks.push(Ticks::default());
+                        let (m, p) = (&self.market, &self.market.pools[i]);
+                        if p.hooked() {
+                            println!("[加入] {}/{} [{}] 池子 {:#x}", m.tokens[p.t0].symbol, m.tokens[p.t1].symbol, p.label, p.addr);
+                        }
+                    }
+                    for p in self.market.pools.iter().filter(|p| p.hooked()) {
+                        t.settled(p.id);
+                    }
+                }
+                Err(e) => eprintln!("[warn] 检查新池子失败，稍后再试: {e:#}"),
+            }
+        }
+        self.close_windows(head.number);
+        Ok(())
+    }
+
+    fn close_windows(&mut self, block: u64) {
+        for w in self.windows.close(block) {
+            println!("[机会结束] 持续 {} 个区块，最高净利 {:.6} ETH | {}", w["blocks"], w["best_net_eth"].as_f64().unwrap_or(0.0), w["path"].as_str().unwrap_or("?"));
+            append_log(self.cfg, "hook_windows.jsonl", &w);
+        }
+    }
+
     fn mute(&mut self, leg: Leg, why: &str, head: u64, states: &[Option<State>]) {
         let Some(st) = states[leg.pool] else { return };
+        let strikes = self.strikes.entry(leg).or_default();
+        let blocks = if self.opts.hooks.is_some() { MUTE_BLOCKS << (*strikes).min(6) } else { MUTE_BLOCKS };
+        *strikes += 1;
         let m = &self.market;
         println!(
-            "[停用] {} -[{}]-> {} 池子 {:#x}：{why}，{MUTE_BLOCKS} 个区块内或池子变化前不用",
+            "[停用] {} -[{}]-> {} 池子 {:#x}：{why}，{blocks} 个区块内或池子变化前不用",
             m.tokens[token_in(m, leg)].symbol,
             m.pools[leg.pool].label,
             m.tokens[token_out(m, leg)].symbol,
             m.pools[leg.pool].addr
         );
-        self.muted.insert(leg, (head + MUTE_BLOCKS, st));
+        self.muted.insert(leg, (head + blocks, st));
         self.ticks[leg.pool] = Ticks::default(); // read its liquidity again next block
         self.market.forget_ladder(leg.pool);
     }
@@ -733,7 +788,7 @@ impl Bot<'_> {
         });
         let (market, ticks, starts) = (&self.market, &self.ticks, &self.starts);
         let adj = edges(market, &states, &self.muted);
-        let (mut ranked, total) = rank(market, &adj, starts, self.opts.max_hops, gas_f, keep_f);
+        let (mut ranked, total) = rank(market, &adj, starts, self.opts.max_hops, gas_f, keep_f, self.opts.hooks.is_some());
         let part = ranked.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get().min(4))).max(64);
         std::thread::scope(|scope| {
             for chunk in ranked.chunks_mut(part) {
@@ -823,6 +878,12 @@ impl Bot<'_> {
                 continue;
             }
             if self.try_execute(head, gas_price, net, &q, &states).await? {
+                if self.opts.hooks.is_some() {
+                    self.windows.seen(describe(&self.market, &q.legs), head.number, net);
+                    if self.cfg.dry_run {
+                        continue; // nothing is sent, so measure the others too
+                    }
+                }
                 break; // one nonce, one bundle per block
             }
             // Reverted or not worth its gas: the same pools would give the same answer again.
@@ -1000,11 +1061,15 @@ impl Bot<'_> {
             "net_eth": eth(kept),
             "dry_run": self.cfg.dry_run,
         });
-        let dir = self.cfg.base_dir.join("logs");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("cycle_opps.jsonl")) {
-            let _ = writeln!(f, "{line}");
-        }
+        append_log(self.cfg, if self.opts.hooks.is_some() { "hook_opps.jsonl" } else { "cycle_opps.jsonl" }, &line);
+    }
+}
+
+fn append_log(cfg: &Config, file: &str, line: &serde_json::Value) {
+    let dir = cfg.base_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(file)) {
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -1017,13 +1082,18 @@ fn convert_fees(m: &Market, token: usize) -> Vec<u32> {
         .collect()
 }
 
-fn discover_options(o: &Options) -> DiscoverOptions<'_> {
+fn hook_keys(o: &Options, t: Option<&Tracker>) -> Vec<PoolKey> {
+    t.zip(o.hooks.as_ref()).map_or(Vec::new(), |(t, h)| t.keys(h.max_tokens))
+}
+
+fn discover_options<'a>(o: &'a Options, keys: &'a [PoolKey], quick: bool) -> DiscoverOptions<'a> {
     DiscoverOptions {
         tokens_file: o.tokens_file.as_deref(),
         long_tail: o.long_tail,
         min_depth_eth: o.min_depth_eth,
         max_pools: o.max_pools,
         skip: &o.skip_venues,
+        hooks: o.hooks.as_ref().map(|_| HookScope { keys, quick }),
     }
 }
 
@@ -1033,10 +1103,29 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         cfg.executor_private_key.parse::<PrivateKeySigner>().ok().map(|s| s.address())
     });
     let venues = Venues::load()?;
+    let mut hooks = None;
+    if let Some(h) = &opts.hooks {
+        // History comes from the log node liq-bot uses too: it takes far larger ranges.
+        let history = RpcClient::new(cfg.log_rpc_url.clone())?;
+        let mut t = Tracker::load(
+            rpc.clone(), Some((history, cfg.log_chunk_blocks)), venues.v4_manager(), cfg.base_dir.join("logs").join("hook_pools.json"),
+        );
+        let head = rpc.block_number().await?;
+        println!("正在读取最近 {} 个区块里新建的 V4 池子（只有第一次慢，之后接着读）……", h.lookback);
+        t.backfill(head, h.lookback).await?;
+        let (all, hooked) = t.counts();
+        println!("V4 池子 {all} 个，其中带 hook 的 {hooked} 个");
+        hooks = Some(t);
+    }
     println!("正在查找所有交易场所的池子，大约需要一分钟……");
-    let market = discover(rpc, &venues, &discover_options(opts)).await?;
+    let keys = hook_keys(opts, hooks.as_ref());
+    let market = discover(rpc, &venues, &discover_options(opts, &keys, false)).await?;
+    if opts.hooks.is_some() {
+        println!("能和别的池子组成循环的 hook 池：{} 个", market.pools.iter().filter(|p| p.hooked()).count());
+    }
     println!(
-        "多跳套利启动 | 模式={} | 代币={} 池子={} | 最多 {} 跳 | 最低保留 {:.6} ETH | 贿赂比例 {:.0}%",
+        "{}启动 | 模式={} | 代币={} 池子={} | 最多 {} 跳 | 最低保留 {:.6} ETH | 贿赂比例 {:.0}%",
+        if opts.hooks.is_some() { "V4 hook 池套利" } else { "多跳套利" },
         if cfg.dry_run { "DRY_RUN(仅模拟)" } else { "LIVE(实盘)" },
         market.pools.iter().flat_map(|p| [p.t0, p.t1]).collect::<HashSet<_>>().len(),
         market.pools.len(),
@@ -1061,6 +1150,9 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
         from,
         rejected: HashMap::new(),
         muted: HashMap::new(),
+        strikes: HashMap::new(),
+        hooks,
+        windows: Windows::default(),
         ticks: Vec::new(),
         pending: Vec::new(),
         heads: None,
@@ -1115,11 +1207,19 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
                     head = *rx.borrow_and_update();
                 }
                 bot.stats.blocks += 1;
-                let scan = tokio::time::timeout(BLOCK_TIMEOUT, bot.on_block(head));
+                let scan = async {
+                    let scanned = tokio::time::timeout(BLOCK_TIMEOUT, bot.on_block(head)).await;
+                    // Looking for pools comes second, so it never delays a trade.
+                    if let Err(e) = tokio::time::timeout(BLOCK_TIMEOUT, bot.track_hooks(head)).await.unwrap_or_else(|_| Err(anyhow!("超时"))) {
+                        eprintln!("[warn] 读取新池子失败，下个区块再试: {e:#}");
+                    }
+                    scanned
+                };
                 let result = tokio::select! {
                     r = scan => r.unwrap_or_else(|_| Err(anyhow!("扫描超时，跳过这个区块"))),
                     _ = &mut stop => {
                         println!("\nStopped by user.");
+                        bot.close_windows(u64::MAX);
                         bot.summary().await;
                         follower.abort();
                         return Ok(());
@@ -1140,6 +1240,7 @@ pub async fn run(rpc: &RpcClient, cfg: &Config, opts: &Options) -> Result<()> {
             }
             _ = &mut stop => {
                 println!("\nStopped by user.");
+                bot.close_windows(u64::MAX);
                 bot.summary().await;
                 follower.abort();
                 return Ok(());
@@ -1247,7 +1348,7 @@ mod tests {
 
     fn search(m: &Market, s: &[Option<State>], starts: &[usize], hops: usize, gas: f64) -> Vec<Candidate> {
         let starts: Vec<Start> = starts.iter().map(|&token| Start { token, cap: 1e30 }).collect();
-        rank(m, &edges(m, s, &HashMap::new()), &starts, hops, gas, 0.0).0
+        rank(m, &edges(m, s, &HashMap::new()), &starts, hops, gas, 0.0, false).0
     }
 
     #[test]
@@ -1354,7 +1455,7 @@ mod tests {
         for hops in [3, 4] {
             let t = Instant::now();
             let adj = edges(&m, &states, &HashMap::new());
-            let (r, total) = rank(&m, &adj, &starts, hops, 1e8, 3e13);
+            let (r, total) = rank(&m, &adj, &starts, hops, 1e8, 3e13, false);
             println!("pools={} hops={hops} found={total} kept={} {:?}", m.pools.len(), r.len(), t.elapsed());
         }
     }

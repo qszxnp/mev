@@ -273,3 +273,25 @@ journalctl -u cycle-bot -f
 ```
 
 - 尚未支持：Ekubo、Balancer、1inch 限价单、同一跳拆单、跟随内存池里的大单。
+
+## 12. 新 V4 hook 池套利 `hook-bot`
+
+直接从 Uniswap V4 的建池事件里找带 hook 的新池子（不依赖代币名单），和其他池子组成循环套利。只做经过至少一个 hook 池的路线，其余部分（闪电贷、模拟、贿赂、Bundle）和 `cycle-bot` 共用，用的也是同一个 `AtomicArbExecutor`，不用重新部署合约。
+
+```bash
+cd bot-rs && cargo build --release && cd ..
+# 只模拟，不发交易（不带 --live 时，即使 .env 里 DRY_RUN=false 也不会发）
+./bot-rs/target/release/mev-bot hook-bot
+# 实盘：.env 里 DRY_RUN=false，并且加 --live
+./bot-rs/target/release/mev-bot hook-bot --live
+```
+
+- 第一次启动会读最近 3 天（`--lookback 21600`）的建池记录，存到 `logs/hook_pools.json`，之后接着读。历史记录走 `LOG_RPC_URL`，读不了时改用 `RPC_HTTP_URL`。
+- 新池子刚建好时往往没有流动性，所以在建池后第 0、3、10、40、150、600 个区块各检查一次，每 1800 个区块全部重查一次。
+- 每个改动兑换价格的 hook 都会先单独试报价并限制 Gas；报价可以但兑换失败的池子会停用，每次失败停用时间翻倍。
+- 需要额外 `hookData` 或只允许指定地址兑换的 hook 不支持，会被自动跳过。
+- 代币名后面的 `~1a2b` 是地址开头，表示不在名单里；名字谁都可以随便起。
+
+看结果：`logs/hook_windows.jsonl` 每行是一个模拟通过的机会，`blocks` 是它持续了几个区块。大多数只有 1 个区块，说明要拼速度；经常超过 5 个区块，才说明确实没人做。`logs/hook_opps.jsonl` 是逐次的模拟结果。
+
+同一个钱包同一时间只能有一个 Rust 程序跑实盘；模拟模式可以和其他程序一起跑。

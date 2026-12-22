@@ -4,6 +4,7 @@ mod bundle;
 mod config;
 mod cycle_bot;
 mod cycle_venues;
+mod hook_bot;
 mod liquidation_bot;
 mod liquidation_monitor;
 mod live;
@@ -96,6 +97,46 @@ enum Commands {
         /// Venues to leave out, comma separated, named as in the startup line (e.g. metric,bancor2)
         #[arg(long, value_delimiter = ',')]
         skip_venues: Vec<String>,
+        /// Live mode stops after this many transactions reverted on chain
+        #[arg(long, default_value_t = 3)]
+        max_reverts: u32,
+        #[arg(long)]
+        once: bool,
+    },
+    /// Arbitrage between new Uniswap V4 pools with a hook and every other venue (DRY_RUN default)
+    HookBot {
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Blocks of pool history to read at the first start (7200 = one day)
+        #[arg(long, default_value_t = 21_600)]
+        lookback: u64,
+        /// Examine at most this many unlisted tokens, newest first
+        #[arg(long, default_value_t = 1_500)]
+        max_tokens: usize,
+        /// Really trade. Needs DRY_RUN=false as well; without this flag everything is only simulated
+        #[arg(long)]
+        live: bool,
+        /// Maximum legs per cycle (2-4)
+        #[arg(long, default_value_t = 3)]
+        max_hops: usize,
+        /// Net profit kept after gas and bribe, in ETH
+        #[arg(long, default_value_t = 0.0001)]
+        min_profit_eth: f64,
+        /// Share of the net surplus paid to the block builder
+        #[arg(long, default_value_t = 0.5)]
+        bribe_ratio: f64,
+        /// Flash-loan size cap, in ETH or the same value of another token
+        #[arg(long, default_value_t = 50.0)]
+        max_loan_eth: f64,
+        /// Ignore pools where a 1% price move absorbs less than this, in ETH
+        #[arg(long, default_value_t = 0.002)]
+        min_depth_eth: f64,
+        /// Address used as `from` for simulation (defaults to EXECUTOR_ADDRESS / the configured key)
+        #[arg(long)]
+        from: Option<String>,
+        /// JSON list of the main tokens; replaces the built-in one
+        #[arg(long)]
+        tokens_file: Option<String>,
         /// Live mode stops after this many transactions reverted on chain
         #[arg(long, default_value_t = 3)]
         max_reverts: u32,
@@ -240,7 +281,47 @@ async fn main() -> Result<()> {
                 skip_venues,
                 max_reverts: max_reverts.max(1),
                 once,
+                hooks: None,
             };
+            cycle_bot::run(&client, &cfg, &opts).await
+        }
+        Commands::HookBot {
+            rpc,
+            lookback,
+            max_tokens,
+            live,
+            max_hops,
+            min_profit_eth,
+            bribe_ratio,
+            max_loan_eth,
+            min_depth_eth,
+            from,
+            tokens_file,
+            max_reverts,
+            once,
+        } => {
+            let client = RpcClient::new(rpc.unwrap_or_else(|| cfg.rpc_http_url.clone()))?;
+            let sim_from = from
+                .map(|s| Address::from_str(s.trim()).map_err(|e| anyhow::anyhow!("invalid --from: {e}")))
+                .transpose()?;
+            let opts = cycle_bot::Options {
+                max_hops: max_hops.clamp(2, cycle_bot::MAX_HOPS),
+                min_keep_wei: eth_to_wei(min_profit_eth),
+                bribe_ratio,
+                max_loan: eth_to_wei(max_loan_eth),
+                top_k: 10,
+                sim_from,
+                tokens_file,
+                long_tail: false,
+                min_depth_eth,
+                max_pools: 1_500,
+                skip_venues: Vec::new(),
+                max_reverts: max_reverts.max(1),
+                once,
+                hooks: Some(hook_bot::Options { lookback, max_tokens }),
+            };
+            let mut cfg = cfg;
+            cfg.dry_run |= !live;
             cycle_bot::run(&client, &cfg, &opts).await
         }
         Commands::MevShare {

@@ -323,6 +323,9 @@ impl Venues {
         })
     }
 
+    pub fn v4_manager(&self) -> Address {
+        self.v4_manager
+    }
     pub fn v3_router(&self) -> Address {
         self.v3[0].router
     }
@@ -389,6 +392,10 @@ pub struct Pool {
 impl Pool {
     pub fn has_ticks(&self) -> bool {
         matches!(self.kind, Kind::V3(_) | Kind::Cl | Kind::V4)
+    }
+    /// Whether a hook is attached, even one that leaves the price alone.
+    pub fn hooked(&self) -> bool {
+        self.key.as_ref().is_some_and(|k| !k.hooks.is_zero())
     }
     pub fn alt(&self) -> Option<&Alt> {
         match &self.kind {
@@ -1427,6 +1434,15 @@ pub struct DiscoverOptions<'a> {
     pub max_pools: usize,
     /// Venue names, as printed in the startup line, to leave out.
     pub skip: &'a [String],
+    /// Set to look only at these V4 pools and at whatever else their tokens trade in.
+    pub hooks: Option<HookScope<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct HookScope<'a> {
+    pub keys: &'a [PoolKey],
+    /// Only the common venues, to add a few pools to a market that is already running.
+    pub quick: bool,
 }
 
 fn load_tokens(o: &DiscoverOptions) -> Result<Vec<Token>> {
@@ -1461,17 +1477,22 @@ fn ui_spacing(fee: u32) -> i32 {
     ((fee as f64 / 50.0).round() as i32).max(1)
 }
 
-fn v4_id(key: &PoolKey) -> B256 {
+pub fn v4_id(key: &PoolKey) -> B256 {
     keccak256(key.abi_encode())
 }
 
 /// Finds every pool worth watching and prices all tokens.
 pub async fn discover(rpc: &RpcClient, v: &Venues, o: &DiscoverOptions<'_>) -> Result<Market> {
     let mut tokens = load_tokens(o)?;
+    let quick = o.hooks.is_some_and(|h| h.quick);
+    if let Some(h) = &o.hooks {
+        scope_tokens(rpc, &mut tokens, h).await?;
+    }
     // Drops anything that is not a contract with `decimals()`, e.g. a mistyped address.
     let calls = tokens.iter().map(|t| (t.addr, IERC20Meta::decimalsCall {}.abi_encode())).collect();
-    let mut ok = multicall(rpc, calls, "latest", 400).await?.into_iter();
-    tokens.retain(|t| ok.next().flatten().is_some_and(|b| b.len() >= 32) || t.addr == WETH);
+    let answers = multicall(rpc, calls, "latest", 400).await?;
+    let mut ok = answers.iter();
+    tokens.retain(|t| ok.next().is_some_and(|b| b.as_ref().is_some_and(|b| b.len() >= 32)) || t.addr == WETH);
 
     let index: HashMap<Address, usize> = tokens.iter().enumerate().map(|(i, t)| (t.addr, i)).collect();
     let sym = |s: &str| tokens.iter().position(|t| t.core && t.symbol == s);
@@ -1526,14 +1547,25 @@ pub async fn discover(rpc: &RpcClient, v: &Venues, o: &DiscoverOptions<'_>) -> R
     let mut pools: Vec<Pool> = multicall(rpc, calls, "latest", 400).await?
         .iter().zip(&make).filter_map(|(r, f)| f(r.as_ref()?)).collect();
 
-    pools.extend(discover_v4(rpc, v, &tokens, &index, &pairs, &pegged).await?);
-    let core: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i].core).collect();
-    pools.extend(discover_curve(rpc, v, &tokens, &core).await.unwrap_or_else(|e| skipped("Curve", e)));
-    pools.extend(discover_fluid(rpc, v, &index).await.unwrap_or_else(|e| skipped("Fluid", e)));
-    pools.extend(discover_metric(rpc, v, &index).await.unwrap_or_else(|e| skipped("Metric", e)));
-    pools.extend(discover_special(rpc, v, &tokens, &sym).await.unwrap_or_else(|e| skipped("固定汇率兑换", e)));
-    pools.extend(discover_bancor(rpc, v, &tokens, &core, &sym).await.unwrap_or_else(|e| skipped("Bancor", e)));
+    pools.extend(discover_v4(rpc, v, &tokens, &index, &pairs, &pegged, o.hooks).await?);
+    let core: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i].core && !quick).collect();
+    if !quick {
+        pools.extend(discover_curve(rpc, v, &tokens, &core).await.unwrap_or_else(|e| skipped("Curve", e)));
+        pools.extend(discover_fluid(rpc, v, &index).await.unwrap_or_else(|e| skipped("Fluid", e)));
+        pools.extend(discover_metric(rpc, v, &index).await.unwrap_or_else(|e| skipped("Metric", e)));
+        pools.extend(discover_special(rpc, v, &tokens, &sym).await.unwrap_or_else(|e| skipped("固定汇率兑换", e)));
+        pools.extend(discover_bancor(rpc, v, &tokens, &core, &sym).await.unwrap_or_else(|e| skipped("Bancor", e)));
+    }
     pools.retain(|p| !o.skip.iter().any(|s| p.label.split('-').next() == Some(s.as_str())));
+    if o.hooks.is_some() {
+        // Most new tokens trade in one pool only. Leaving them out here saves thousands of quotes.
+        let mut keep: Vec<usize> = (0..pools.len()).collect();
+        drop_dead_ends(&pools, &mut keep, tokens.len());
+        let works = vet_hooks(rpc, v, &pools, &keep).await;
+        keep.retain(|i| works.contains(i));
+        drop_dead_ends(&pools, &mut keep, tokens.len());
+        pools = keep.into_iter().map(|i| pools[i].clone()).collect();
+    }
     if pools.is_empty() {
         return Err(anyhow!("一个池子都没找到，请确认 RPC_HTTP_URL 是以太坊主网节点"));
     }
@@ -1670,22 +1702,41 @@ impl Market {
         keep.sort_by(|a, b| b.0.total_cmp(&a.0));
         keep.truncate(o.max_pools);
         let mut keep: Vec<usize> = keep.into_iter().map(|k| k.1).collect();
-        loop {
-            let mut degree = vec![0; self.tokens.len()];
-            for &i in &keep {
-                degree[self.pools[i].t0] += 1;
-                degree[self.pools[i].t1] += 1;
-            }
-            let before = keep.len();
-            keep.retain(|&i| degree[self.pools[i].t0] > 1 && degree[self.pools[i].t1] > 1);
-            if keep.len() == before {
-                break;
-            }
-        }
+        drop_dead_ends(&self.pools, &mut keep, self.tokens.len());
         keep.sort_unstable();
         self.pools = keep.iter().map(|&i| self.pools[i].clone()).collect();
         self.ladders = keep.iter().map(|&i| self.ladders[i].clone()).collect();
         self.params = keep.iter().map(|&i| self.params[i].clone()).collect();
+    }
+
+    /// Adds what another discovery found. Existing pools and tokens keep their numbers.
+    /// Returns the numbers of the added pools.
+    pub fn absorb(&mut self, other: Market) -> Vec<usize> {
+        let mut at: HashMap<Address, usize> = self.tokens.iter().enumerate().map(|(i, t)| (t.addr, i)).collect();
+        let mut map = Vec::with_capacity(other.tokens.len());
+        for (t, price) in other.tokens.into_iter().zip(&other.price) {
+            let i = *at.entry(t.addr).or_insert_with(|| {
+                self.tokens.push(t);
+                self.price.push(0.0);
+                self.tokens.len() - 1
+            });
+            if self.price[i] == 0.0 {
+                self.price[i] = *price;
+            }
+            map.push(i);
+        }
+        let mut known: HashSet<(Address, B256)> = self.pools.iter().map(|p| (p.addr, p.id)).collect();
+        let mut added = Vec::new();
+        for ((mut p, l), params) in other.pools.into_iter().zip(other.ladders).zip(other.params) {
+            if known.insert((p.addr, p.id)) {
+                (p.t0, p.t1) = (map[p.t0], map[p.t1]);
+                added.push(self.pools.len());
+                self.pools.push(p);
+                self.ladders.push(l);
+                self.params.push(params);
+            }
+        }
+        added
     }
 
     /// "v3 210, v4 180, curve 45, ..." for the startup line.
@@ -1703,6 +1754,69 @@ impl Market {
     }
 }
 
+/// Removes pools of tokens that have no second pool: they cannot be part of a cycle.
+fn drop_dead_ends(pools: &[Pool], keep: &mut Vec<usize>, tokens: usize) {
+    loop {
+        let mut degree = vec![0; tokens];
+        for &i in keep.iter() {
+            degree[pools[i].t0] += 1;
+            degree[pools[i].t1] += 1;
+        }
+        let before = keep.len();
+        keep.retain(|&i| degree[pools[i].t0] > 1 && degree[pools[i].t1] > 1);
+        if keep.len() == before {
+            return;
+        }
+    }
+}
+
+/// Reduces the token list to what the given pools trade, plus the tokens every route needs, and
+/// adds the tokens that are on no list.
+async fn scope_tokens(rpc: &RpcClient, tokens: &mut Vec<Token>, h: &HookScope<'_>) -> Result<()> {
+    let erc20 = |c: Address| if c.is_zero() { WETH } else { c };
+    let mut used: HashSet<Address> = h.keys.iter().flat_map(|k| [erc20(k.currency0), erc20(k.currency1)]).collect();
+    tokens.retain(|t| {
+        let always = if h.quick { ["WETH", "USDC", "USDT"].contains(&t.symbol.as_str()) } else { LOAN_TOKENS.contains(&t.symbol.as_str()) };
+        used.remove(&t.addr) || (t.core && always)
+    });
+    let unlisted: Vec<Address> = used.into_iter().collect();
+    let calls = unlisted.iter().map(|a| (*a, IERC20Meta::symbolCall {}.abi_encode())).collect();
+    for (addr, r) in unlisted.iter().zip(multicall(rpc, calls, "latest", 200).await?) {
+        let name = r.and_then(|b| IERC20Meta::symbolCall::abi_decode_returns(&b).ok()).unwrap_or_default();
+        tokens.push(Token { symbol: crate::hook_bot::unlisted_symbol(&name, *addr), addr: *addr, core: false, alt_only: false });
+    }
+    Ok(())
+}
+
+/// Tries every hook once, by itself and with limited gas. Anyone can deploy a hook; one that
+/// burns all gas would take the other quotes of its multicall down with it.
+async fn vet_hooks(rpc: &RpcClient, v: &Venues, pools: &[Pool], keep: &[usize]) -> HashSet<usize> {
+    const GAS: u64 = 3_000_000;
+    stream::iter(keep.iter().copied())
+        .map(|i| async move {
+            let p = &pools[i];
+            if p.alt() != Some(&Alt::V4Hook) {
+                return Some(i);
+            }
+            // One direction may be closed. The sizes only have to buy something: 0.001 of an
+            // 18-decimal token, or one 6-decimal dollar.
+            for zfo in [true, false] {
+                for amount in [1_000_000_000_000_000u64, 1_000_000] {
+                    let (to, data) = v4_quote(v, p, zfo, U256::from(amount))?;
+                    match rpc.eth_call_raw_at(None, to, &data, "latest", Some(GAS)).await {
+                        Ok(r) if word(&r, 0).is_some_and(|o| !o.is_zero()) => return Some(i),
+                        _ => {}
+                    }
+                }
+            }
+            None
+        })
+        .buffer_unordered(6)
+        .filter_map(|r| async move { r })
+        .collect()
+        .await
+}
+
 /// Uniswap V4 has no way to list the pools of a pair, so candidates come from two sources: common
 /// fee and tick-spacing combinations, and the pools DexScreener shows for each main token.
 async fn discover_v4(
@@ -1712,6 +1826,7 @@ async fn discover_v4(
     index: &HashMap<Address, usize>,
     pairs: &[(usize, usize, bool)],
     pegged: &[Vec<usize>],
+    hooks: Option<HookScope<'_>>,
 ) -> Result<Vec<Pool>> {
     let code = rpc.call("eth_getCode", serde_json::json!([v.v4_manager, "latest"])).await?;
     if code.as_str().is_none_or(|c| c.len() < 10) {
@@ -1744,7 +1859,10 @@ async fn discover_v4(
             }
         }
     }
-    keys.extend(dexscreener_v4(rpc, v, tokens).await);
+    keys.extend(hooks.iter().flat_map(|h| h.keys.iter().cloned()));
+    if !hooks.is_some_and(|h| h.quick) {
+        keys.extend(dexscreener_v4(rpc, v, tokens).await);
+    }
     let mut seen = HashSet::new();
     let keys: Vec<(B256, PoolKey)> = keys.into_iter().map(|k| (v4_id(&k), k)).filter(|(id, _)| seen.insert(*id)).collect();
     let calls = keys.iter().map(|(id, _)| (v.v4_view, IStateView::getSlot0Call { id: *id }.abi_encode())).collect();
