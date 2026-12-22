@@ -3,6 +3,7 @@ mod arb_bot;
 mod bundle;
 mod config;
 mod cycle_bot;
+mod cycle_venues;
 mod liquidation_bot;
 mod liquidation_monitor;
 mod live;
@@ -58,7 +59,7 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
-    /// Multi-hop (2-4 legs) UniV2/Sushi/UniV3 WETH cycle arbitrage, modelled on 0x5738... (DRY_RUN default)
+    /// Multi-hop cycle arbitrage across Uniswap V2/V3/V4, Curve, Fluid, Metric and more (DRY_RUN default)
     CycleBot {
         #[arg(long)]
         rpc: Option<String>,
@@ -71,11 +72,11 @@ enum Commands {
         /// Share of the net surplus paid to the block builder
         #[arg(long, default_value_t = 0.5)]
         bribe_ratio: f64,
-        /// Flash-loan size cap in WETH
+        /// Flash-loan size cap, in ETH or the same value of another token
         #[arg(long, default_value_t = 200.0)]
         max_loan_eth: f64,
         /// How many candidate cycles get an exact on-chain quote per block
-        #[arg(long, default_value_t = 6)]
+        #[arg(long, default_value_t = 10)]
         top_k: usize,
         /// Address used as `from` for simulation (defaults to EXECUTOR_ADDRESS / the configured key)
         #[arg(long)]
@@ -83,6 +84,18 @@ enum Commands {
         /// JSON token universe: [{"symbol": "...", "address": "0x..."}]; replaces the built-in list
         #[arg(long)]
         tokens_file: Option<String>,
+        /// Leave out the ~490 smaller tokens of Uniswap's default list (fewer RPC requests)
+        #[arg(long)]
+        no_long_tail: bool,
+        /// Ignore pools where a 1% price move absorbs less than this, in ETH
+        #[arg(long, default_value_t = 0.01)]
+        min_depth_eth: f64,
+        /// Watch at most this many pools, deepest first
+        #[arg(long, default_value_t = 1200)]
+        max_pools: usize,
+        /// Venues to leave out, comma separated, named as in the startup line (e.g. metric,bancor2)
+        #[arg(long, value_delimiter = ',')]
+        skip_venues: Vec<String>,
         /// Live mode stops after this many transactions reverted on chain
         #[arg(long, default_value_t = 3)]
         max_reverts: u32,
@@ -202,6 +215,10 @@ async fn main() -> Result<()> {
             top_k,
             from,
             tokens_file,
+            no_long_tail,
+            min_depth_eth,
+            max_pools,
+            skip_venues,
             max_reverts,
             once,
         } => {
@@ -217,6 +234,10 @@ async fn main() -> Result<()> {
                 top_k: top_k.max(1),
                 sim_from,
                 tokens_file,
+                long_tail: !no_long_tail,
+                min_depth_eth,
+                max_pools,
+                skip_venues,
                 max_reverts: max_reverts.max(1),
                 once,
             };

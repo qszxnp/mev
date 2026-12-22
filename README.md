@@ -234,7 +234,7 @@ tail -f logs/arb_run.log   # 查看 ABA 套利日志
 
 ## 11. Rust 多跳套利 `cycle-bot`（仿 `0x5738...`）
 
-从 WETH 出发，经 2～4 个池子换回 WETH；覆盖 UniV2、SushiSwap、Uniswap V3 全部费率档。使用已部署的 `AtomicArbExecutor`（`ARB_EXECUTOR_CONTRACT_ADDRESS`），不需要重新部署合约。
+借出一种币，经 2～4 个池子换回同一种币。使用已部署的 `AtomicArbExecutor`（`ARB_EXECUTOR_CONTRACT_ADDRESS`），不需要重新部署合约。
 
 ```bash
 cd /home/ubuntu/mev/bot-rs && cargo build --release && cd ..
@@ -242,13 +242,25 @@ cd /home/ubuntu/mev/bot-rs && cargo build --release && cd ..
 ./bot-rs/target/release/mev-bot cycle-bot             # 持续运行，是否发送由 DRY_RUN 决定
 ```
 
-- 每个区块：读取全部池子状态 → 本地闭式解初筛 → 按真实 tick 流动性精算 → 链上精确报价 → 模拟真实交易 → 提交私有 Bundle。
+覆盖范围：
+
+- 普通池子：Uniswap V2/V3/V4、SushiSwap V2/V3、PancakeSwap V2/V3、Aero Slipstream、Curve、Fluid、Metric、Bancor V2/V3。
+- 固定汇率兑换：Sky PSM（USDC⇄DAI/USDS）、DAI⇄USDS、stETH⇄wstETH、sUSDS/sDAI/scrvUSD 存取、sUSDe 存入、rETH 赎回、Lido ARM。
+- 起步的币：WETH、USDC、USDT、wstETH、DAI、USDS、WBTC、cbBTC、weETH、PYUSD，取决于 Morpho 当时能借多少。
+- 代币：48 个主要代币两两组合，加上 Uniswap 默认列表里约 490 个小币对 WETH/USDC/USDT。
+- V4 池子来自常见费率组合和 DexScreener；`DEXSCREENER_URL=off` 可关闭后者。
+
+启动时要先查找池子，约一分钟；之后约每 6 小时重新查找一次。
+
+- 每个区块：读取全部池子状态 → 本地闭式解初筛 → 按真实流动性或抽样报价精算 → 链上精确报价 → 模拟真实交易 → 提交私有 Bundle。
 - 验证通过的机会记录在 `logs/cycle_opps.jsonl`，DRY_RUN 时也会记录，可用来评估策略。
 - 常用参数：`--max-hops`、`--min-profit-eth`、`--bribe-ratio`、`--top-k`、`--tokens-file`。
+- 省 RPC 额度：`--no-long-tail`（不看小币）、`--max-pools 500`、`--skip-venues metric,bancor2`（名称见启动时的“交易场所”一行）。
 - 不要与 `probe_hunter.py` 或 `liq-bot` 用同一个钱包同时实盘，nonce 会冲突。
 - 启动时会检查私钥、钱包地址、余额、合约白名单等；实盘模式下有问题直接退出。
 - 累计 3 笔交易上链后回滚会自动停止（`--max-reverts`）。每 300 个区块打印一行 `[统计]`。
-- 利润以 WETH 留在执行合约里，不会自动转回钱包；Gas 从钱包扣。
+- 利润以借出的那种币留在执行合约里（`[统计]` 会列出），不会自动转回钱包；Gas 从钱包扣。
+- 给 builder 的钱从利润里出；借的不是 WETH 时，会先把一部分利润换成 ETH。
 
 长期运行用 systemd（崩溃或重启服务器后自动拉起）：
 
@@ -260,4 +272,4 @@ journalctl -u cycle-bot -f
 # 切换实盘：把服务文件里的 DRY_RUN=true 改成 false，再 daemon-reload 和 restart
 ```
 
-- 尚未支持：Uniswap V4、Curve、Bancor、1inch 限价单、同一跳拆单。
+- 尚未支持：Ekubo、Balancer、1inch 限价单、同一跳拆单、跟随内存池里的大单。

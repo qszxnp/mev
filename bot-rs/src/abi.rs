@@ -79,6 +79,7 @@ sol! {
         function owner() external view returns (address);
         function paused() external view returns (bool);
         function weth() external view returns (address);
+        function morpho() external view returns (address);
         function executors(address account) external view returns (bool);
         function executeDirectArb(ArbPlan calldata plan) external returns (uint256 profit);
         function executeMorphoFlashArb(address loanToken, uint256 loanAmount, ArbPlan calldata plan) external returns (uint256 profit);

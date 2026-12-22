@@ -1,6 +1,6 @@
 # 安装方法见 README 第 11 节
 [Unit]
-Description=cycle-bot (multi-hop WETH arbitrage)
+Description=cycle-bot (multi-hop arbitrage)
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0

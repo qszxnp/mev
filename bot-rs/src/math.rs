@@ -96,6 +96,15 @@ pub fn univ2_get_amount_out(
     numerator / denominator
 }
 
+/// Exact constant-product output with the fee in millionths.
+pub fn univ2_amount_out_ppm(amount_in: U256, reserve_in: U256, reserve_out: U256, fee_ppm: u32) -> U256 {
+    if amount_in.is_zero() || reserve_in.is_zero() || reserve_out.is_zero() || fee_ppm >= 1_000_000 {
+        return U256::ZERO;
+    }
+    let paid = amount_in * U256::from(1_000_000 - fee_ppm);
+    paid * reserve_out / (reserve_in * U256::from(1_000_000u64) + paid)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TwoPoolArbQuote {
     /// Optimal borrow/input amount in base token (e.g. WETH).
