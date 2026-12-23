@@ -18,7 +18,7 @@
 """
 import argparse, json, os, re, sys, time, urllib.request
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 GAMMA = os.getenv("GAMMA_URL", "https://gamma-api.polymarket.com")
 CLOB = os.getenv("CLOB_URL", "https://clob.polymarket.com")
@@ -134,6 +134,41 @@ def source(m):
     return ("binance" in t, "12:00" in t, "coinbase" in t, "chainlink" in t, "pyth" in t)
 
 
+def by_date(day, m):
+    """“by December 31”这类日期。没写年份时用市场的截止时间推，两者对不上就放弃：
+    把 2026 年底当成 2027 年底，组合会整个反过来，两边可能一起输。"""
+    month = MONTHS.index(day[1].lower()) + 1
+    last = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+    try:
+        # 美东 12 月 31 日午夜在 UTC 里已经是次年 1 月 1 日
+        end = datetime.fromisoformat(m["end"].replace("Z", "+00:00")) - timedelta(days=1)
+        date = datetime(int(day[3] or end.year), month, int(day[2] or last), tzinfo=timezone.utc)
+    except Exception:
+        return None
+    return date if day[3] or abs((date - end).days) <= 5 else None
+
+
+def threshold(m):
+    """价位阶梯的方向和数字：+1 数字越大越容易满足，-1 数字越小越容易满足。看不懂返回 None"""
+    q = m["q"]
+    if re.search(r"\bbetween\b", q, re.I):
+        return None
+    arrow = {"↓": 1, "↑": -1}.get((re.search("[↓↑]", m["name"] + " " + q) or [""])[0])
+    down = re.search(r"\b(?:or (?:lower|below|less)|\(low\))", q, re.I)
+    up = re.search(r"\b(?:or (?:higher|above|more|greater)|\(high\))", q, re.I)
+    for rx, sign in ((UP, -1), (DOWN, 1)):
+        hit = rx.search(q)
+        if not hit:
+            continue
+        # “reach”“hit”本身不分涨跌：箭头和 or lower 说了算，互相矛盾就放弃
+        says = {x for x in (arrow, 1 if down else None, -1 if up else None) if x}
+        if len(says) > 1 or (says and says != {sign} and not hit[0].lower().startswith("reach")):
+            return None
+        sign = says.pop() if says else sign
+        return sign, number(hit[1], hit[2]), q[:hit.start()] + ("up #" if sign < 0 else "down #") + q[hit.end():]
+    return None
+
+
 def ladders(ms):
     """同一事件里，除了一个数字（或一个日期）之外问题完全相同的市场。返回 (种类, 容易满足的, 难满足的)"""
     groups = defaultdict(list)
@@ -141,17 +176,13 @@ def ladders(ms):
         if not m["yesno"]:
             continue
         day = DAY.search(m["q"])
-        if day:
-            year = int(day[3] or (m["end"] or "2026")[:4])
-            key = (year, MONTHS.index(day[1].lower()), int(day[2] or 31))
-            groups["日期", DAY.sub("by #", m["q"]).lower()].append((key, m))
-        for kind, rx, sign in (("价格", UP, -1), ("价格", DOWN, 1)):
-            hit = rx.search(m["q"])
-            # “between”“or” 说明是区间，不是阶梯
-            if hit and not re.search(r"\bbetween\b", m["q"], re.I):
-                rest = m["q"][:hit.start()] + ("up #" if sign < 0 else "down #") + m["q"][hit.end():]
-                groups[kind, rest.lower()].append((sign * number(hit[1], hit[2]), m))
-                break
+        date = by_date(day, m) if day else None
+        if date:
+            groups["日期", DAY.sub("by #", m["q"]).lower()].append((date.timestamp(), m))
+        x = threshold(m)
+        if x and (not day or date):
+            # 日期也写进分组，只比较同一天的价位
+            groups["价格", x[2].lower() + str(date)].append((x[0] * x[1], m))
     for (kind, _), g in groups.items():
         g.sort(key=lambda x: x[0], reverse=True)  # 前面的最容易满足
         for i, (a, easy) in enumerate(g):
@@ -194,7 +225,7 @@ def hedges(pairs):
             between.append((x[1].lower(), number(x[2], x[3]), number(x[4], x[5]), e, m))
             continue
         x = TOUCH.search(m["q"])
-        if x:
+        if x and "↓" not in m["name"] and not re.search(r"\b(?:low|lower|below)\b", m["q"], re.I):
             touch.append((x[1].lower(), number(x[2], x[3]), x[4], e, m))
     for coin, lo, hi, e, m in between:
         side = above.get((coin, (m["end"] or "")[:10], source(m)), {})
@@ -255,7 +286,7 @@ def scan(a):
         jobs.append(("全买 YES", e, [(m["yes"], m["fee"]) for m in ms], 1.0, f"{n} 个选项", e.get("endDate") or ms[0]["end"], "；".join(warn)))
     jobs += [(kind, e, legs, pay, name, end, "") for kind, e, legs, pay, name, end in hedges(pairs)]
     books = load_books(sorted({t for j in jobs for t, _ in j[2]}))
-    found, near = [], []
+    found, near, odd = [], [], []
     for kind, e, legs, payout, name, end, warn in jobs:
         r = walk([(books.get(t, []), f) for t, f in legs], payout, a.max_usd)
         if not r:
@@ -266,20 +297,35 @@ def scan(a):
             r["days"] = d
             if d and r["cost"]:
                 r["apr"] = r["profit"] / r["cost"] * 365 / d
+        r["edge"] = -r["gap"] / payout
         (found if r["profit"] >= a.min_profit else near).append(r)
+    # 真实的无风险差价不会有好几个百分点。差太多说明规则读错了，或者两个市场并不等价，
+    # 同一事件里同类的其他结果也就不可信。
+    bad = {(r["url"], r["kind"]) for r in found if r["edge"] > a.max_edge / 100}
+    odd = [r for r in found if (r["url"], r["kind"]) in bad or r["warn"]]
+    found = [r for r in found if r not in odd]
+    # 同一事件的几个组合往往共用同一批挂单，利润不能相加，只留最好的一个
+    best = {}
+    for r in sorted(found, key=lambda r: -r["profit"]):
+        best.setdefault(r["url"], {**r, "more": -1})["more"] += 1
+    found = list(best.values())
     now = datetime.now().strftime("%H:%M:%S")
     count = defaultdict(int)
     for j in jobs:
         count[j[0]] += 1
     print("  检查了：" + "，".join(f"{k} {n}" for k, n in count.items()))
-    print(f"[{now}] 事件={len(events)} 组合={len(jobs)} 盘口={len(books)} 扣费后有利润={len(found)}")
+    print(f"[{now}] 事件={len(events)} 组合={len(jobs)} 盘口={len(books)} 扣费后有利润={len(found)} 个事件，可疑={len(odd)}")
     for r in sorted(found, key=lambda r: -r["profit"]):
         line = f"  ✅ {r['kind']} | 利润 ${r['profit']:.2f} | 投入 ${r['cost']:.2f} (含手续费 ${r['fees']:.2f}) | {r['size']:.1f} 份 | {r['title']} / {r['name']}"
         if r.get("days"):
             line += f" | 要等约 {r['days']:.0f} 天" + (f"，年化 {r['apr'] * 100:.1f}%" if r.get("apr") else "")
-        print(line + (f" | ⚠️ {r['warn']}" if r["warn"] else "") + f"\n     {r['url']}")
+        print(line + (f" | 同事件另有 {r['more']} 个类似组合" if r["more"] else "") + f"\n     {r['url']}")
         with open("poly_opps.jsonl", "a") as f:
             f.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), **r}, ensure_ascii=False) + "\n")
+    if odd and a.odd:
+        print("  ⚠️ 可疑，不要买（差价大得不合理，或者选项不完整）：")
+        for r in sorted(odd, key=lambda r: -r["edge"])[:a.odd]:
+            print(f"    差价 {r['edge'] * 100:.1f}% | {r['kind']} | {r['title'][:50]} / {r['name'][:50]}" + (f" | {r['warn']}" if r["warn"] else ""))
     if a.near:
         print("  离赚钱最近的：")
         for r in sorted(near, key=lambda r: r["gap"])[:a.near]:
@@ -293,6 +339,8 @@ if __name__ == "__main__":
     p.add_argument("--min-profit", type=float, default=1.0, help="扣费后至少赚多少美元才显示")
     p.add_argument("--max-usd", type=float, default=1000.0, help="每个机会最多投入多少美元")
     p.add_argument("--near", type=int, default=5, help="另外显示几个最接近的")
+    p.add_argument("--max-edge", type=float, default=3.0, help="差价超过百分之几就当成规则读错，不算机会")
+    p.add_argument("--odd", type=int, default=5, help="另外显示几个可疑的")
     p.add_argument("--loop", type=float, default=0, help="每隔多少秒重复扫描")
     a = p.parse_args()
     try:
